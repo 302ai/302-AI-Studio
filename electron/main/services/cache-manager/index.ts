@@ -14,6 +14,7 @@ import type { CacheInfo } from "@shared/storage/general-settings";
 import fs from "fs-extra";
 import os from "os";
 import path from "path";
+import { isNonRootAbsolutePath, isPathInside, isSymbolicLink } from "../../utils/path-safety";
 import { generalSettingsStorage } from "../storage-service/general-settings-storage";
 
 const logger = createLogger("services");
@@ -90,6 +91,13 @@ export class CacheManager {
 	 */
 	private async isValidCacheBase(baseDir: string): Promise<boolean> {
 		try {
+			// Empty / relative / filesystem-root paths are never valid: they
+			// would make stray-file cleanup and nested cache roots resolve
+			// against the process CWD or the volume root.
+			if (!isNonRootAbsolutePath(baseDir)) {
+				logger.warn(`[CacheManager] Rejected non-absolute or root base dir: ${baseDir}`);
+				return false;
+			}
 			const resolved = path.resolve(baseDir);
 
 			// Defense-in-depth: block obviously dangerous locations.
@@ -186,11 +194,24 @@ export class CacheManager {
 	 * in the base dir, so the user's own files are always safe.
 	 */
 	private async recoverStrayFiles(baseDir: string): Promise<void> {
+		if (!isNonRootAbsolutePath(baseDir)) {
+			logger.warn(`[CacheManager] Refusing stray recovery from unsafe base: ${baseDir}`);
+			return;
+		}
 		const cacheRoot = this.resolveCacheRoot(baseDir);
 
 		for (const subdir of Object.values(CACHE_SUBDIRS)) {
 			const stray = path.join(baseDir, subdir);
 			const proper = path.join(cacheRoot, subdir);
+			if (!isPathInside(baseDir, stray) || path.basename(stray) !== subdir) {
+				logger.warn(`[CacheManager] Refusing unsafe stray path: ${stray}`);
+				continue;
+			}
+			// Never follow a symlink out of the user-selected base.
+			if (await isSymbolicLink(stray)) {
+				logger.warn(`[CacheManager] Refusing to move symlinked stray path: ${stray}`);
+				continue;
+			}
 
 			try {
 				if (!(await fs.pathExists(stray))) continue;
@@ -217,8 +238,20 @@ export class CacheManager {
 	 * Only removes directories whose names exactly match our known subdirs.
 	 */
 	private async cleanupStrayFiles(baseDir: string): Promise<void> {
+		// The stored base can be empty, relative or "/" after an old bug. In
+		// that case path.join(baseDir, "temp") would resolve to a relative or
+		// root-level directory, so cleanup must be skipped entirely.
+		if (!isNonRootAbsolutePath(baseDir)) {
+			logger.warn(`[CacheManager] Refusing stray cleanup from unsafe base: ${baseDir}`);
+			return;
+		}
+
 		for (const subdir of Object.values(CACHE_SUBDIRS)) {
 			const stray = path.join(baseDir, subdir);
+			if (!isPathInside(baseDir, stray) || path.basename(stray) !== subdir) {
+				logger.warn(`[CacheManager] Refusing unsafe cleanup path: ${stray}`);
+				continue;
+			}
 			try {
 				if (!(await fs.pathExists(stray))) continue;
 				await fs.remove(stray);
@@ -303,6 +336,20 @@ export class CacheManager {
 	private async migrateCacheFiles(oldCacheRoot: string, newCacheRoot: string): Promise<void> {
 		logger.info(`[CacheManager] Migrating ${oldCacheRoot} -> ${newCacheRoot}`);
 
+		// Only remove a directory that is unmistakably our managed cache root:
+		// <non-root base>/302-ai-studio. This protects against corrupted state
+		// or a user-selected base that is itself a filesystem root.
+		const isManagedCacheRoot = (candidate: string): boolean =>
+			isNonRootAbsolutePath(candidate) &&
+			path.basename(candidate) === CACHE_ROOT_SUBDIR &&
+			path.dirname(candidate) !== path.parse(candidate).root;
+
+		if (!isManagedCacheRoot(oldCacheRoot) || !isManagedCacheRoot(newCacheRoot)) {
+			throw new Error(
+				`Refusing to migrate unsafe cache roots: ${oldCacheRoot} -> ${newCacheRoot}`,
+			);
+		}
+
 		const oldExists = await fs.pathExists(oldCacheRoot);
 		if (!oldExists) {
 			logger.info("[CacheManager] Old cache root missing; creating new one");
@@ -361,6 +408,9 @@ export class CacheManager {
 			const entries = await fs.readdir(dirPath, { withFileTypes: true });
 			for (const entry of entries) {
 				const fullPath = path.join(dirPath, entry.name);
+				// Do not follow symlinks during size accounting: they can point
+				// outside the cache and create cycles.
+				if (entry.isSymbolicLink()) continue;
 				if (entry.isDirectory()) {
 					size += await this.getDirectorySize(fullPath);
 				} else {
@@ -388,9 +438,17 @@ export class CacheManager {
 
 	async clearAllCache(): Promise<void> {
 		logger.info("[CacheManager] Clearing all cache");
+		const root = this.getCacheRoot();
 		const dirs = [this.getTempCacheDir()];
 		for (const dir of dirs) {
 			try {
+				// The directory must be a strict child of the managed cache
+				// root and must not be a symlink (emptyDir would otherwise
+				// clear the link target).
+				if (!isPathInside(root, dir) || (await isSymbolicLink(dir))) {
+					logger.warn(`[CacheManager] Refusing to clear unsafe path: ${dir}`);
+					continue;
+				}
 				if (await fs.pathExists(dir)) {
 					await fs.emptyDir(dir);
 					logger.info(`[CacheManager] Cleared ${dir}`);

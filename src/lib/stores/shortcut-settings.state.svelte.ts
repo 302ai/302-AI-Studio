@@ -1,4 +1,5 @@
 import { PersistedState } from "$lib/hooks/persisted-state.svelte";
+import { migratePlatformKeys, toShortcutSyncPayload } from "$lib/shortcut/shortcut-settings-utils";
 import { type ShortcutAction, type ShortcutScope } from "$lib/shortcut/shortcut-config";
 import { DEFAULT_SHORTCUTS } from "@shared/config/default-shortcuts";
 import { createLogger } from "@shared/logger";
@@ -62,29 +63,10 @@ class ShortcutSettingsManager {
 
 		// Only apply platform-specific migration on non-Mac platforms
 		if (!isMac) {
-			// Check if any shortcut has Cmd or Option
-			const hasOldKeys = currentShortcuts.some((s) =>
-				s.keys.some((key) => key === "Cmd" || key === "Option"),
-			);
-
-			if (hasOldKeys) {
-				// Migrate Cmd -> Ctrl and Option -> Alt (Windows/Linux only)
-				const migratedShortcuts = currentShortcuts.map((shortcut) => ({
-					...shortcut,
-					keys: shortcut.keys.map((key) => {
-						if (key === "Cmd") {
-							needsUpdate = true;
-							return "Ctrl";
-						}
-						if (key === "Option") {
-							needsUpdate = true;
-							return "Alt";
-						}
-						return key;
-					}),
-				}));
-
-				currentShortcuts.splice(0, currentShortcuts.length, ...migratedShortcuts);
+			const migrated = migratePlatformKeys(currentShortcuts, false);
+			if (migrated.changed) {
+				needsUpdate = true;
+				currentShortcuts.splice(0, currentShortcuts.length, ...migrated.shortcuts);
 			}
 		}
 
@@ -134,8 +116,18 @@ class ShortcutSettingsManager {
 				updates.push(defaultShortcut.action);
 				needsUpdate = true;
 			} else {
-				// No update needed, keep user's shortcut as is
-				updatedShortcuts.push(userShortcut!);
+				// No update needed, keep user's shortcut as is. If the action is
+				// missing entirely (corrupt state), recreate it from defaults.
+				updatedShortcuts.push(
+					userShortcut ?? {
+						id: defaultShortcut.id,
+						action: defaultShortcut.action,
+						keys: Array.from(defaultShortcut.keys),
+						scope: defaultShortcut.scope,
+						order: defaultShortcut.order,
+						version: defaultShortcut.version,
+					},
+				);
 			}
 		}
 
@@ -202,13 +194,7 @@ if (typeof window !== "undefined" && window.electronAPI) {
 	$effect.root(() => {
 		$effect(() => {
 			const state = persistedShortcutSettings.current;
-			const serializableShortcuts = state.shortcuts.map((s) => ({
-				id: s.id,
-				action: s.action,
-				keys: [...s.keys],
-				scope: s.scope,
-				order: s.order,
-			}));
+			const serializableShortcuts = toShortcutSyncPayload(state.shortcuts);
 			window.electronAPI.shortcutService
 				.updateShortcuts(serializableShortcuts)
 				.catch((err) => {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parse, stringify } from "superjson";
 import { createLogger } from "@shared/logger";
 import { cacheManager } from "../services/cache-manager";
+import { isPathInside, sanitizeFileComponent } from "./path-safety";
 
 const logger = createLogger("utils");
 
@@ -22,10 +23,15 @@ export class TempStorage {
 		}
 	}
 
+	private static isManagedTempPath(filePath: string): boolean {
+		return isPathInside(this.getTempDir(), filePath);
+	}
+
 	static writeData(data: any, prefix: string = "data"): string {
 		this.ensureTempDir();
 
-		const fileName = `${prefix}-${nanoid()}.json`;
+		const safePrefix = sanitizeFileComponent(prefix, "data");
+		const fileName = `${safePrefix}-${nanoid()}.json`;
 		const filePath = join(this.getTempDir(), fileName);
 
 		try {
@@ -42,6 +48,10 @@ export class TempStorage {
 	}
 
 	static readData<T = any>(filePath: string): T | null {
+		if (!this.isManagedTempPath(filePath)) {
+			logger.warn("TempStorage: Refusing to read outside temp dir", filePath);
+			return null;
+		}
 		if (!existsSync(filePath)) {
 			logger.warn("TempStorage: File does not exist", filePath);
 			return null;
@@ -56,6 +66,10 @@ export class TempStorage {
 		}
 	}
 	static cleanupFile(filePath: string): void {
+		if (!this.isManagedTempPath(filePath)) {
+			logger.warn("TempStorage: Refusing to clean up outside temp dir", filePath);
+			return;
+		}
 		try {
 			if (existsSync(filePath)) {
 				unlinkSync(filePath);

@@ -19,6 +19,22 @@ interface ShortcutMatch {
 	scope: ShortcutScope;
 }
 
+interface ViewContext {
+	windowId: number;
+	viewId: string;
+	webContents: Electron.WebContents;
+	beforeInputListener: (event: Electron.Event, input: Electron.Input) => void;
+	destroyedListener: () => void;
+}
+
+/** Priority used for conflict/shadow reporting and lookup. */
+const SCOPE_PRIORITY: ShortcutScope[] = ["webview", "window", "app", "global"];
+
+const scopePriority = (scope: ShortcutScope): number => {
+	const index = SCOPE_PRIORITY.indexOf(scope);
+	return index === -1 ? SCOPE_PRIORITY.length : index;
+};
+
 export class ShortcutEngine {
 	private shortcuts: ShortcutBinding[] = [];
 	private handler: ShortcutHandler | null = null;
@@ -30,11 +46,9 @@ export class ShortcutEngine {
 	private windowIndex = new Map<number, Map<string, ShortcutBinding>>();
 	private webviewIndex = new Map<string, Map<string, ShortcutBinding>>();
 
-	// Track view listeners for detachment/reattachment
-	private viewListeners = new Map<
-		number,
-		(event: Electron.Event, input: Electron.Input) => void
-	>();
+	// Track attached views/listeners so a view destroy or rebind cannot leak
+	// before-input-event handlers.
+	private viewContexts = new Map<number, ViewContext>();
 
 	// Deduplication: track last handled shortcut to prevent duplicate triggers
 	private lastHandledKey: string | null = null;
@@ -58,40 +72,83 @@ export class ShortcutEngine {
 	}
 
 	attachToView(view: WebContentsView, windowId: number, viewId: string): void {
-		const webContentsId = view.webContents.id;
+		const webContents = view.webContents;
+		if (webContents.isDestroyed()) return;
 
-		// Remove existing listener if any
-		this.detachFromView(view);
+		const webContentsId = webContents.id;
 
-		// Create and store the listener
+		// Remove existing listener/context if any (view reuse/rebind).
+		this.detachByWebContentsId(webContentsId);
+
 		const listener = (electronEvent: Electron.Event, input: Electron.Input) => {
 			this.handleBeforeInput(electronEvent, input, windowId, viewId);
 		};
+		const destroyedListener = () => {
+			this.detachByWebContentsId(webContentsId);
+		};
 
-		this.viewListeners.set(webContentsId, listener);
-		view.webContents.on("before-input-event", listener);
+		webContents.on("before-input-event", listener);
+		webContents.once("destroyed", destroyedListener);
+		this.viewContexts.set(webContentsId, {
+			windowId,
+			viewId,
+			webContents,
+			beforeInputListener: listener,
+			destroyedListener,
+		});
+		this.rebuildIndexes();
 	}
 
 	detachFromView(view: WebContentsView): void {
-		const webContentsId = view.webContents.id;
-		const existingListener = this.viewListeners.get(webContentsId);
+		this.detachByWebContentsId(view.webContents.id);
+	}
 
-		if (existingListener) {
-			view.webContents.off("before-input-event", existingListener);
-			this.viewListeners.delete(webContentsId);
+	detachAll(): void {
+		for (const webContentsId of [...this.viewContexts.keys()]) {
+			this.detachByWebContentsId(webContentsId);
 		}
 	}
 
+	private detachByWebContentsId(webContentsId: number): void {
+		const context = this.viewContexts.get(webContentsId);
+		if (!context) return;
+		this.viewContexts.delete(webContentsId);
+
+		try {
+			if (!context.webContents.isDestroyed()) {
+				context.webContents.removeListener("destroyed", context.destroyedListener);
+				context.webContents.removeListener(
+					"before-input-event",
+					context.beforeInputListener,
+				);
+			}
+		} catch (error) {
+			logger.warn(`[ShortcutEngine] Failed to detach view ${webContentsId}:`, error);
+		}
+
+		this.rebuildIndexes();
+	}
+
 	getConflicts(): ShortcutConflict[] {
-		return this.conflicts;
+		return this.conflicts.map((conflict) => ({
+			...conflict,
+			bindings: [...conflict.bindings],
+		}));
 	}
 
 	getSyncInfo() {
 		return {
-			shortcuts: this.shortcuts,
+			shortcuts: this.shortcuts.map((shortcut) => ({
+				...shortcut,
+				keys: [...shortcut.keys],
+			})),
 			appliedAt: this.lastSync,
-			conflicts: this.conflicts,
+			conflicts: this.getConflicts(),
 		};
+	}
+
+	getAttachedViewCount(): number {
+		return this.viewContexts.size;
 	}
 
 	handleKeyPressed(keyEvent: ShortcutKeyPressEvent): void {
@@ -102,7 +159,6 @@ export class ShortcutEngine {
 		);
 		const viewId = keyEvent.viewId || "";
 
-		// Check if this is editable and the shortcut requires non-editable
 		const match = this.findMatch(key, windowId, viewId);
 		logger.info(
 			`[ShortcutEngine] Find Match Result for "${key}":`,
@@ -114,7 +170,6 @@ export class ShortcutEngine {
 			return;
 		}
 
-		// Dispatch the action
 		this.dispatch(match.binding.action, { windowId, viewId });
 	}
 
@@ -135,7 +190,18 @@ export class ShortcutEngine {
 					this.appIndex.set(key, shortcut);
 					break;
 				case "window":
+					for (const context of this.viewContexts.values()) {
+						const map = this.windowIndex.get(context.windowId) ?? new Map();
+						map.set(key, shortcut);
+						this.windowIndex.set(context.windowId, map);
+					}
+					break;
 				case "webview":
+					for (const context of this.viewContexts.values()) {
+						const map = this.webviewIndex.get(context.viewId) ?? new Map();
+						map.set(key, shortcut);
+						this.webviewIndex.set(context.viewId, map);
+					}
 					break;
 			}
 		}
@@ -143,27 +209,47 @@ export class ShortcutEngine {
 
 	detectConflicts(): void {
 		const conflicts: ShortcutConflict[] = [];
-		const keyMap = new Map<string, { scope: ShortcutScope; bindings: ShortcutBinding[] }>();
+		const keyMap = new Map<string, ShortcutBinding[]>();
 
 		for (const shortcut of this.shortcuts) {
 			const key = keysToString(shortcut.keys);
-			const existing = keyMap.get(key);
-
-			if (existing && existing.scope === shortcut.scope) {
-				existing.bindings.push(shortcut);
-			} else if (!existing) {
-				keyMap.set(key, { scope: shortcut.scope, bindings: [shortcut] });
-			}
+			const bindings = keyMap.get(key) ?? [];
+			bindings.push(shortcut);
+			keyMap.set(key, bindings);
 		}
 
-		for (const [key, { scope, bindings }] of keyMap) {
-			if (bindings.length > 1) {
-				conflicts.push({
-					key,
-					bindings,
-					scope,
-					reason: "same-scope",
-				});
+		for (const [key, bindings] of keyMap) {
+			const byScope = new Map<ShortcutScope, ShortcutBinding[]>();
+			for (const binding of bindings) {
+				const list = byScope.get(binding.scope) ?? [];
+				list.push(binding);
+				byScope.set(binding.scope, list);
+			}
+
+			for (const [scope, scopedBindings] of byScope) {
+				if (scopedBindings.length > 1) {
+					conflicts.push({
+						key,
+						bindings: [...scopedBindings],
+						scope,
+						reason: "same-scope",
+					});
+				}
+			}
+
+			if (byScope.size > 1) {
+				const ordered = [...bindings].sort(
+					(a, b) => scopePriority(a.scope) - scopePriority(b.scope),
+				);
+				const dominant = ordered[0];
+				for (const shadowed of ordered.slice(1)) {
+					conflicts.push({
+						key,
+						bindings: [dominant, shadowed],
+						scope: shadowed.scope,
+						reason: "shadowed",
+					});
+				}
 			}
 		}
 
@@ -201,6 +287,11 @@ export class ShortcutEngine {
 		windowId: number,
 		viewId: string,
 	): void {
+		// `before-input-event` fires for keyDown, keyUp and char. Only a
+		// keyDown should trigger an action, otherwise every shortcut fires
+		// twice on some platforms.
+		if (input.type !== "keyDown") return;
+
 		const keys = normalizeKeys(input as InputEventLike);
 		const key = keysToString(keys);
 
@@ -212,18 +303,18 @@ export class ShortcutEngine {
 		const match = this.findMatch(key, windowId, viewId);
 
 		if (match) {
-			// Debounce: prevent duplicate triggers within the debounce window
+			// Debounce duplicate events for the same window/view/key. The
+			// viewId is part of the identity so switching views quickly cannot
+			// swallow a legitimate shortcut in the new view.
 			const now = Date.now();
-			const keyIdentifier = `${windowId}:${key}`;
+			const keyIdentifier = `${windowId}:${viewId}:${key}`;
 			const timeSinceLastHandle = now - this.lastHandledTime;
 
 			if (this.lastHandledKey === keyIdentifier && timeSinceLastHandle < this.DEBOUNCE_MS) {
-				// This is a duplicate event within the debounce window, ignore it
 				electronEvent.preventDefault();
 				return;
 			}
 
-			// Update debounce tracking
 			this.lastHandledKey = keyIdentifier;
 			this.lastHandledTime = now;
 
@@ -251,8 +342,29 @@ export class ShortcutEngine {
 	}
 
 	private dispatch(action: string, ctx: ShortcutContext): void {
-		if (this.handler) {
-			this.handler(action, ctx);
+		if (!this.handler) return;
+		try {
+			const result = this.handler(action, ctx);
+			if (result && typeof result.then === "function") {
+				void result.catch((error) => {
+					logger.error(`[ShortcutEngine] Handler failed for ${action}:`, error);
+				});
+			}
+		} catch (error) {
+			// A broken action must not take down the input event listener.
+			logger.error(`[ShortcutEngine] Handler threw for ${action}:`, error);
 		}
+	}
+
+	dispose(): void {
+		this.detachAll();
+		globalShortcut.unregisterAll();
+		this.handler = null;
+		this.shortcuts = [];
+		this.conflicts = [];
+		this.globalIndex.clear();
+		this.appIndex.clear();
+		this.windowIndex.clear();
+		this.webviewIndex.clear();
 	}
 }

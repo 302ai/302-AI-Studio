@@ -9,6 +9,11 @@ export type TrackableView = {
 	webContents: TrackableWebContents;
 };
 
+export interface ViewLoadTrackerOptions {
+	setTimeoutFn?: typeof setTimeout;
+	clearTimeoutFn?: typeof clearTimeout;
+}
+
 const waitForViewReady = (view: TrackableView): Promise<void> =>
 	new Promise((resolve) => {
 		const webContents = view.webContents;
@@ -23,7 +28,10 @@ const waitForViewReady = (view: TrackableView): Promise<void> =>
 			return;
 		}
 
+		let settled = false;
 		const done = () => {
+			if (settled) return;
+			settled = true;
 			cleanup();
 			resolve();
 		};
@@ -43,9 +51,20 @@ const waitForViewReady = (view: TrackableView): Promise<void> =>
 
 export class ViewLoadTracker {
 	private pending: Promise<void>[] = [];
+	private readonly setTimeoutFn: typeof setTimeout;
+	private readonly clearTimeoutFn: typeof clearTimeout;
+
+	constructor(options: ViewLoadTrackerOptions = {}) {
+		this.setTimeoutFn = options.setTimeoutFn ?? setTimeout;
+		this.clearTimeoutFn = options.clearTimeoutFn ?? clearTimeout;
+	}
 
 	track(view: TrackableView) {
 		this.pending.push(waitForViewReady(view));
+	}
+
+	get pendingCount(): number {
+		return this.pending.length;
 	}
 
 	async waitForAll(timeoutMs: number) {
@@ -54,10 +73,18 @@ export class ViewLoadTracker {
 
 		if (pending.length === 0) return;
 
+		let timer: ReturnType<typeof setTimeout> | null = null;
 		const timeout = new Promise<void>((resolve) => {
-			setTimeout(resolve, timeoutMs);
+			timer = this.setTimeoutFn(resolve, timeoutMs);
 		});
 
-		await Promise.race([Promise.allSettled(pending), timeout]);
+		try {
+			await Promise.race([Promise.allSettled(pending), timeout]);
+		} finally {
+			// Do not keep the event loop alive after all views have loaded.
+			if (timer !== null) {
+				this.clearTimeoutFn(timer);
+			}
+		}
 	}
 }

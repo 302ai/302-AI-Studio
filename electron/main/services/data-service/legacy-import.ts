@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import type { StorageValue } from "@302ai/unstorage";
 import type { ImportResult } from "@shared/types";
 import { createLogger } from "@shared/logger";
 
@@ -8,10 +9,25 @@ import { readFile } from "fs/promises";
 import { storageService } from "../storage-service";
 
 /**
+ * Storage surface required by the legacy importer. Injecting it keeps the
+ * parsing/mapping logic testable without Electron or a real filesystem.
+ */
+export interface LegacyImportStorage {
+	getItemInternal(key: string): Promise<unknown>;
+	setItemInternal(key: string, value: unknown): Promise<void>;
+}
+
+const isRecord = (value: unknown): value is Record<string, any> =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+const sanitizeRecords = (value: unknown): Record<string, any>[] =>
+	Array.isArray(value) ? value.filter(isRecord) : [];
+
+/**
  * Format citations in legacy format to markdown list format
  * Converts lines like "[1] https://..." to "- [1] https://..."
  */
-function formatCitations(text: string): string {
+export function formatCitations(text: string): string {
 	const lines = text.split("\n");
 	const formattedLines: string[] = [];
 	let inCitationBlock = false;
@@ -42,11 +58,18 @@ function formatCitations(text: string): string {
 	return formattedLines.join("\n");
 }
 
+const parseDate = (value: unknown): Date => {
+	const date = value === undefined || value === null ? new Date() : new Date(value as string);
+	return Number.isNaN(date.getTime()) ? new Date() : date;
+};
+
 /**
  * Parse content with <reason>, <think>, or <thinking> tags into parts array
  */
-function parseContentToParts(content: string): any[] {
+export function parseContentToParts(content: unknown): any[] {
 	const parts: any[] = [];
+	const sourceText =
+		typeof content === "string" ? content : content == null ? "" : String(content);
 
 	// Match <reason>, <think>, or <thinking> tags
 	const reasonRegex = /<reason>([\s\S]*?)<\/reason>/gi;
@@ -60,7 +83,7 @@ function parseContentToParts(content: string): any[] {
 	let match;
 	[reasonRegex, thinkRegex, thinkingRegex].forEach((regex) => {
 		regex.lastIndex = 0;
-		while ((match = regex.exec(content)) !== null) {
+		while ((match = regex.exec(sourceText)) !== null) {
 			matches.push({
 				start: match.index,
 				end: match.index + match[0].length,
@@ -77,7 +100,7 @@ function parseContentToParts(content: string): any[] {
 	matches.forEach((m) => {
 		// Add text before this reasoning block
 		if (lastIndex < m.start) {
-			const textContent = content.substring(lastIndex, m.start).trim();
+			const textContent = sourceText.substring(lastIndex, m.start).trim();
 			if (textContent) {
 				parts.push({ type: "text", text: formatCitations(textContent) });
 			}
@@ -88,8 +111,8 @@ function parseContentToParts(content: string): any[] {
 	});
 
 	// Add remaining text
-	if (lastIndex < content.length) {
-		const textContent = content.substring(lastIndex).trim();
+	if (lastIndex < sourceText.length) {
+		const textContent = sourceText.substring(lastIndex).trim();
 		if (textContent) {
 			parts.push({ type: "text", text: formatCitations(textContent) });
 		}
@@ -97,24 +120,24 @@ function parseContentToParts(content: string): any[] {
 
 	// If no reasoning blocks found, return original content as text
 	if (parts.length === 0) {
-		return [{ type: "text", text: formatCitations(content) }];
+		return [{ type: "text", text: formatCitations(sourceText) }];
 	}
 
 	return parts;
 }
 
-interface LegacyDataFormat {
+export interface LegacyDataFormat {
 	data: {
-		providers: any[];
-		models: any[];
-		tabs: any[];
-		threads: any[];
-		threadMcpServers: any[];
-		messages: any[];
-		attachments: any[];
-		mcpServers: any[];
-		settings: any[];
-		shortcuts: any[];
+		providers: Record<string, any>[];
+		models: Record<string, any>[];
+		tabs: Record<string, any>[];
+		threads: Record<string, any>[];
+		threadMcpServers: Record<string, any>[];
+		messages: Record<string, any>[];
+		attachments: Record<string, any>[];
+		mcpServers: Record<string, any>[];
+		settings: Record<string, any>[];
+		shortcuts: Record<string, any>[];
 	};
 }
 
@@ -124,9 +147,66 @@ interface ImportStats {
 	mcpServers: { added: number; skipped: number; failed: number };
 	threads: { added: number; skipped: number; failed: number };
 	messages: { added: number; skipped: number; failed: number };
-	settings: { updated: number; skipped: number };
+	settings: { updated: number; skipped: number; failed: number };
 	shortcuts: { added: number; skipped: number; failed: number };
 	tabs: { added: number; skipped: number; failed: number };
+}
+
+/**
+ * Accept both `{ data: {...} }` and the older flat `{ providers, models,
+ * threads, ... }` shape, drop malformed entries and fill optional collections.
+ * Returns null when the required collections are missing.
+ */
+export function normalizeLegacyData(input: unknown): LegacyDataFormat | null {
+	if (!isRecord(input)) return null;
+
+	const root = isRecord(input.data) ? input.data : input;
+	if (
+		!Array.isArray(root.providers) ||
+		!Array.isArray(root.models) ||
+		!Array.isArray(root.threads)
+	) {
+		return null;
+	}
+
+	const settingsValue = root.settings;
+	const settings = Array.isArray(settingsValue)
+		? sanitizeRecords(settingsValue)
+		: isRecord(settingsValue)
+			? [settingsValue]
+			: [];
+
+	return {
+		data: {
+			providers: sanitizeRecords(root.providers),
+			models: sanitizeRecords(root.models),
+			tabs: sanitizeRecords(root.tabs),
+			threads: sanitizeRecords(root.threads),
+			threadMcpServers: sanitizeRecords(root.threadMcpServers),
+			messages: sanitizeRecords(root.messages),
+			attachments: sanitizeRecords(root.attachments),
+			mcpServers: sanitizeRecords(root.mcpServers),
+			settings,
+			shortcuts: sanitizeRecords(root.shortcuts),
+		},
+	};
+}
+
+export function validateLegacyData(data: unknown): data is LegacyDataFormat {
+	return normalizeLegacyData(data) !== null;
+}
+
+function hasImportFailures(stats: ImportStats): boolean {
+	return (
+		stats.providers.failed > 0 ||
+		stats.models.failed > 0 ||
+		stats.mcpServers.failed > 0 ||
+		stats.threads.failed > 0 ||
+		stats.messages.failed > 0 ||
+		stats.settings.failed > 0 ||
+		stats.shortcuts.failed > 0 ||
+		stats.tabs.failed > 0
+	);
 }
 
 export async function importLegacyJson(): Promise<ImportResult> {
@@ -146,10 +226,10 @@ export async function importLegacyJson(): Promise<ImportResult> {
 
 		const jsonPath = filePaths[0];
 		const fileContent = await readFile(jsonPath, "utf-8");
-		let legacyData: LegacyDataFormat;
+		let parsed: unknown;
 
 		try {
-			legacyData = JSON.parse(fileContent);
+			parsed = JSON.parse(fileContent);
 		} catch (_error) {
 			return {
 				success: false,
@@ -157,50 +237,11 @@ export async function importLegacyJson(): Promise<ImportResult> {
 			};
 		}
 
-		if (!validateLegacyData(legacyData)) {
-			return {
-				success: false,
-				message: "Invalid legacy data format",
-			};
-		}
-
-		const stats: ImportStats = {
-			providers: { added: 0, skipped: 0, failed: 0 },
-			models: { added: 0, skipped: 0, failed: 0 },
-			mcpServers: { added: 0, skipped: 0, failed: 0 },
-			threads: { added: 0, skipped: 0, failed: 0 },
-			messages: { added: 0, skipped: 0, failed: 0 },
-			settings: { updated: 0, skipped: 0 },
-			shortcuts: { added: 0, skipped: 0, failed: 0 },
-			tabs: { added: 0, skipped: 0, failed: 0 },
-		};
-
-		const providerIdMap = await importProviders(legacyData.data.providers, stats);
-		await importModels(legacyData.data.models, providerIdMap, stats);
-		await importMcpServers(legacyData.data.mcpServers, stats);
-		await importThreads(
-			legacyData.data.threads,
-			legacyData.data.threadMcpServers,
-			legacyData.data.messages,
-			legacyData.data.attachments,
-			legacyData.data.models,
-			stats,
-		);
-		await importSettings(legacyData.data.settings, legacyData.data.models, stats);
-		await importShortcuts(legacyData.data.shortcuts, stats);
-
-		const totalAdded =
-			stats.providers.added +
-			stats.models.added +
-			stats.mcpServers.added +
-			stats.threads.added +
-			stats.messages.added;
-
-		return {
-			success: true,
-			message: `Successfully imported ${totalAdded} items`,
-			importedFiles: totalAdded,
-		};
+		return await importLegacyData(parsed, {
+			getItemInternal: (key) => storageService.getItemInternal(key),
+			setItemInternal: (key, value) =>
+				storageService.setItemInternal(key, value as StorageValue),
+		});
 	} catch (error) {
 		logger.error("Failed to import legacy JSON:", error);
 		return {
@@ -210,34 +251,87 @@ export async function importLegacyJson(): Promise<ImportResult> {
 	}
 }
 
-function validateLegacyData(data: unknown): data is LegacyDataFormat {
-	if (!data || typeof data !== "object") return false;
-	const legacyData = data as Partial<LegacyDataFormat>;
-	if (!legacyData.data || typeof legacyData.data !== "object") return false;
-
-	const requiredArrays = ["providers", "models", "threads"];
-	for (const key of requiredArrays) {
-		if (!Array.isArray(legacyData.data[key as keyof typeof legacyData.data])) {
-			return false;
-		}
+/**
+ * Import normalized legacy data into an injected storage adapter.
+ * Returns `success: false` when any section failed so the caller can roll back
+ * to its pre-import backup instead of leaving a half-applied state.
+ */
+export async function importLegacyData(
+	input: unknown,
+	storage: LegacyImportStorage,
+): Promise<ImportResult> {
+	const legacyData = normalizeLegacyData(input);
+	if (!legacyData) {
+		return {
+			success: false,
+			message: "Invalid legacy data format",
+		};
 	}
-	return true;
+
+	const stats: ImportStats = {
+		providers: { added: 0, skipped: 0, failed: 0 },
+		models: { added: 0, skipped: 0, failed: 0 },
+		mcpServers: { added: 0, skipped: 0, failed: 0 },
+		threads: { added: 0, skipped: 0, failed: 0 },
+		messages: { added: 0, skipped: 0, failed: 0 },
+		settings: { updated: 0, skipped: 0, failed: 0 },
+		shortcuts: { added: 0, skipped: 0, failed: 0 },
+		tabs: { added: 0, skipped: 0, failed: 0 },
+	};
+
+	const providerIdMap = await importProviders(legacyData.data.providers, stats, storage);
+	await importModels(legacyData.data.models, providerIdMap, stats, storage);
+	await importMcpServers(legacyData.data.mcpServers, stats, storage);
+	await importThreads(
+		legacyData.data.threads,
+		legacyData.data.threadMcpServers,
+		legacyData.data.messages,
+		legacyData.data.attachments,
+		legacyData.data.models,
+		stats,
+		storage,
+	);
+	await importSettings(legacyData.data.settings, legacyData.data.models, stats, storage);
+	await importShortcuts(legacyData.data.shortcuts, stats, storage);
+
+	const totalAdded =
+		stats.providers.added +
+		stats.models.added +
+		stats.mcpServers.added +
+		stats.threads.added +
+		stats.messages.added;
+
+	if (hasImportFailures(stats)) {
+		return {
+			success: false,
+			message: `Import completed with errors (${totalAdded} items imported). Previous data will be restored.`,
+			importedFiles: totalAdded,
+		};
+	}
+
+	return {
+		success: true,
+		message: `Successfully imported ${totalAdded} items`,
+		importedFiles: totalAdded,
+	};
 }
 
 async function importProviders(
-	legacyProviders: any[],
+	legacyProviders: Record<string, any>[],
 	stats: ImportStats,
+	storage: LegacyImportStorage,
 ): Promise<Map<string, string>> {
 	// Return a map of old provider ID -> new provider ID
 	const providerIdMap = new Map<string, string>();
 
 	try {
-		const existingProviders =
-			((await storageService.getItemInternal("app-providers")) as any[]) || [];
+		const storedProviders = await storage.getItemInternal("app-providers");
+		const existingProviders = Array.isArray(storedProviders) ? storedProviders : [];
 		const existingByName = new Map(existingProviders.map((p) => [p.name, p]));
 
 		const updatedProviders = [...existingProviders];
 		const newProviders = [];
+		let dirty = false;
 
 		// Map legacy provider names to standard built-in provider IDs
 		const STANDARD_PROVIDER_IDS: Record<string, string> = {
@@ -285,19 +379,18 @@ async function importProviders(
 				if (existingIndex !== -1) {
 					updatedProviders[existingIndex] = newProvider;
 					stats.providers.added++;
+					dirty = true;
 				}
 			} else {
 				// Add as new provider
 				newProviders.push(newProvider);
 				stats.providers.added++;
+				dirty = true;
 			}
 		}
 
-		if (newProviders.length > 0 || updatedProviders.length !== existingProviders.length) {
-			await storageService.setItemInternal("app-providers", [
-				...updatedProviders,
-				...newProviders,
-			]);
+		if (dirty) {
+			await storage.setItemInternal("app-providers", [...updatedProviders, ...newProviders]);
 		}
 	} catch (error) {
 		logger.error("Failed to import providers:", error);
@@ -308,19 +401,21 @@ async function importProviders(
 }
 
 async function importModels(
-	legacyModels: any[],
+	legacyModels: Record<string, any>[],
 	providerIdMap: Map<string, string>,
 	stats: ImportStats,
+	storage: LegacyImportStorage,
 ): Promise<void> {
 	try {
-		const existingModels =
-			((await storageService.getItemInternal("app-models")) as any[]) || [];
+		const storedModels = await storage.getItemInternal("app-models");
+		const existingModels = Array.isArray(storedModels) ? storedModels : [];
 		const existingByNameAndProvider = new Map(
 			existingModels.map((m) => [`${m.name}:${m.providerId}`, m]),
 		);
 
 		const updatedModels = [...existingModels];
 		const newModels = [];
+		let dirty = false;
 
 		for (const legacy of legacyModels) {
 			// Map old providerId to new providerId
@@ -349,16 +444,18 @@ async function importModels(
 				if (existingIndex !== -1) {
 					updatedModels[existingIndex] = newModel;
 					stats.models.added++;
+					dirty = true;
 				}
 			} else {
 				// Add as new model
 				newModels.push(newModel);
 				stats.models.added++;
+				dirty = true;
 			}
 		}
 
-		if (newModels.length > 0 || updatedModels.length !== existingModels.length) {
-			await storageService.setItemInternal("app-models", [...updatedModels, ...newModels]);
+		if (dirty) {
+			await storage.setItemInternal("app-models", [...updatedModels, ...newModels]);
 		}
 	} catch (error) {
 		logger.error("Failed to import models:", error);
@@ -366,14 +463,19 @@ async function importModels(
 	}
 }
 
-async function importMcpServers(legacyServers: any[], stats: ImportStats): Promise<void> {
+async function importMcpServers(
+	legacyServers: Record<string, any>[],
+	stats: ImportStats,
+	storage: LegacyImportStorage,
+): Promise<void> {
 	try {
-		const existingServers =
-			((await storageService.getItemInternal("app-mcp-servers")) as any[]) || [];
+		const storedServers = await storage.getItemInternal("app-mcp-servers");
+		const existingServers = Array.isArray(storedServers) ? storedServers : [];
 		const existingByName = new Map(existingServers.map((s) => [s.name, s]));
 
 		const updatedServers = [...existingServers];
 		const newServers = [];
+		let dirty = false;
 
 		for (const legacy of legacyServers) {
 			const newServer = {
@@ -386,8 +488,8 @@ async function importMcpServers(legacyServers: any[], stats: ImportStats): Promi
 				icon: legacy.icon,
 				enabled: legacy.enabled,
 				order: legacy.order,
-				createdAt: new Date(legacy.createdAt),
-				updatedAt: new Date(legacy.updatedAt),
+				createdAt: parseDate(legacy.createdAt),
+				updatedAt: parseDate(legacy.updatedAt),
 				advancedSettings: legacy.advancedSettings || {
 					timeout: 0,
 					customHeaders: {},
@@ -404,19 +506,18 @@ async function importMcpServers(legacyServers: any[], stats: ImportStats): Promi
 				if (existingIndex !== -1) {
 					updatedServers[existingIndex] = newServer;
 					stats.mcpServers.added++;
+					dirty = true;
 				}
 			} else {
 				// Add as new server
 				newServers.push(newServer);
 				stats.mcpServers.added++;
+				dirty = true;
 			}
 		}
 
-		if (newServers.length > 0 || updatedServers.length !== existingServers.length) {
-			await storageService.setItemInternal("app-mcp-servers", [
-				...updatedServers,
-				...newServers,
-			]);
+		if (dirty) {
+			await storage.setItemInternal("app-mcp-servers", [...updatedServers, ...newServers]);
 		}
 	} catch (error) {
 		logger.error("Failed to import MCP servers:", error);
@@ -425,25 +526,27 @@ async function importMcpServers(legacyServers: any[], stats: ImportStats): Promi
 }
 
 async function importThreads(
-	legacyThreads: any[],
-	threadMcpServers: any[],
-	legacyMessages: any[],
-	legacyAttachments: any[],
-	legacyModels: any[],
+	legacyThreads: Record<string, any>[],
+	threadMcpServers: Record<string, any>[],
+	legacyMessages: Record<string, any>[],
+	legacyAttachments: Record<string, any>[],
+	legacyModels: Record<string, any>[],
 	stats: ImportStats,
+	storage: LegacyImportStorage,
 ): Promise<void> {
 	const BATCH_SIZE = 10;
 	try {
-		const existingMetadata = ((await storageService.getItemInternal(
+		const storedMetadata = (await storage.getItemInternal(
 			"ThreadStorage:thread-metadata",
-		)) as any) || {
-			threadIds: [],
-			favorites: [],
+		)) as any;
+		const existingMetadata = {
+			threadIds: Array.isArray(storedMetadata?.threadIds) ? storedMetadata.threadIds : [],
+			favorites: Array.isArray(storedMetadata?.favorites) ? storedMetadata.favorites : [],
 		};
 		const existingThreadIds = new Set(existingMetadata.threadIds);
 
-		const importedModels =
-			((await storageService.getItemInternal("app-models")) as any[]) || [];
+		const storedModels = await storage.getItemInternal("app-models");
+		const importedModels = Array.isArray(storedModels) ? storedModels : [];
 
 		const legacyModelIdToName = new Map<string, string>();
 		for (const legacyModel of legacyModels) {
@@ -500,23 +603,21 @@ async function importThreads(
 					selectedModel: selectedModel,
 					isPrivateChatActive: legacy.isPrivate,
 					reasoningEffort: "off",
-					updatedAt: new Date(legacy.updatedAt),
+					updatedAt: parseDate(legacy.updatedAt),
 				};
 
-				batchOps.push(
-					storageService.setItemInternal(`app-thread:${legacy.id}`, threadData),
-				);
+				batchOps.push(storage.setItemInternal(`app-thread:${legacy.id}`, threadData));
 
 				const threadMessages = legacyMessages.filter((m) => m.threadId === legacy.id);
 				if (threadMessages.length > 0) {
 					threadMessages.sort((a, b) => a.orderSeq - b.orderSeq);
 
 					const convertedMessages = threadMessages.map((msg) => {
-						const metadata = msg.metadata || {};
+						const metadata = isRecord(msg.metadata) ? { ...msg.metadata } : {};
 						if (msg.createdAt && !metadata.createdAt) {
-							metadata.createdAt = new Date(msg.createdAt);
+							metadata.createdAt = parseDate(msg.createdAt);
 						} else if (metadata.createdAt && typeof metadata.createdAt === "string") {
-							metadata.createdAt = new Date(metadata.createdAt);
+							metadata.createdAt = parseDate(metadata.createdAt);
 						}
 
 						if (msg.modelName && !metadata.model) {
@@ -542,12 +643,12 @@ async function importThreads(
 							...msg,
 							parts: parts,
 							metadata: metadata,
-							createdAt: msg.createdAt ? new Date(msg.createdAt) : new Date(),
+							createdAt: parseDate(msg.createdAt),
 						};
 					});
 
 					batchOps.push(
-						storageService.setItemInternal(
+						storage.setItemInternal(
 							`app-chat-messages:${legacy.id}`,
 							convertedMessages,
 						),
@@ -556,6 +657,7 @@ async function importThreads(
 				}
 
 				newThreadIds.push(legacy.id);
+				existingThreadIds.add(legacy.id);
 				if (legacy.collected) {
 					newFavorites.push(legacy.id);
 				}
@@ -566,7 +668,7 @@ async function importThreads(
 		}
 
 		if (newThreadIds.length > 0) {
-			await storageService.setItemInternal("ThreadStorage:thread-metadata", {
+			await storage.setItemInternal("ThreadStorage:thread-metadata", {
 				threadIds: [...existingMetadata.threadIds, ...newThreadIds],
 				favorites: [...existingMetadata.favorites, ...newFavorites],
 			});
@@ -578,18 +680,22 @@ async function importThreads(
 }
 
 async function importSettings(
-	legacySettings: any[],
-	legacyModels: any[],
+	legacySettings: Record<string, any>[],
+	legacyModels: Record<string, any>[],
 	stats: ImportStats,
+	storage: LegacyImportStorage,
 ): Promise<void> {
 	if (!legacySettings || legacySettings.length === 0) return;
 
 	try {
 		const legacy = legacySettings[0];
+		if (!isRecord(legacy)) return;
 
 		// Import General Settings
-		const existingGeneralSettings =
-			((await storageService.getItemInternal("GeneralSettingsStorage:state")) as any) || {};
+		const storedGeneralSettings = await storage.getItemInternal("GeneralSettingsStorage:state");
+		const existingGeneralSettings = isRecord(storedGeneralSettings)
+			? storedGeneralSettings
+			: {};
 
 		const layoutMode = legacy.widescreenMode
 			? "wide"
@@ -597,7 +703,7 @@ async function importSettings(
 				? "ultra-wide"
 				: "default";
 
-		await storageService.setItemInternal("GeneralSettingsStorage:state", {
+		await storage.setItemInternal("GeneralSettingsStorage:state", {
 			...existingGeneralSettings,
 			language: legacy.language || existingGeneralSettings.language || "zh",
 			autoUpdate: legacy.autoUpdate ?? existingGeneralSettings.autoUpdate ?? false,
@@ -607,13 +713,12 @@ async function importSettings(
 		});
 
 		// Import Preferences Settings
-		const existingPreferencesSettings =
-			((await storageService.getItemInternal("PreferencesSettingsStorage:state")) as any) ||
-			{};
+		const storedPreferences = await storage.getItemInternal("PreferencesSettingsStorage:state");
+		const existingPreferencesSettings = isRecord(storedPreferences) ? storedPreferences : {};
 
 		// Load the imported models from storage to match model IDs
-		const importedModels =
-			((await storageService.getItemInternal("app-models")) as any[]) || [];
+		const storedModels = await storage.getItemInternal("app-models");
+		const importedModels = Array.isArray(storedModels) ? storedModels : [];
 
 		// Create a map from legacy model ID to model name
 		const legacyModelIdToName = new Map<string, string>();
@@ -649,7 +754,7 @@ async function importSettings(
 			titleGenerationTiming = "off";
 		}
 
-		await storageService.setItemInternal("PreferencesSettingsStorage:state", {
+		await storage.setItemInternal("PreferencesSettingsStorage:state", {
 			...existingPreferencesSettings,
 			autoHideCode:
 				legacy.collapseCodeBlock ?? existingPreferencesSettings.autoHideCode ?? false,
@@ -678,6 +783,7 @@ async function importSettings(
 		stats.settings.updated++;
 	} catch (error) {
 		logger.error("Failed to import settings:", error);
+		stats.settings.failed++;
 	}
 }
 
@@ -686,17 +792,23 @@ async function importSettings(
  * e.g., "clear-messages" -> "clearMessages"
  *       "switch-to-tab-1" -> "switchToTab1"
  */
-function convertActionName(kebabAction: string): string {
+export function convertActionName(kebabAction: string): string {
 	return kebabAction.replace(/-([a-z0-9])/g, (_, letter) => letter.toUpperCase());
 }
 
-async function importShortcuts(legacyShortcuts: any[], stats: ImportStats): Promise<void> {
+async function importShortcuts(
+	legacyShortcuts: Record<string, any>[],
+	stats: ImportStats,
+	storage: LegacyImportStorage,
+): Promise<void> {
 	if (!legacyShortcuts || legacyShortcuts.length === 0) return;
 
 	try {
-		const existingState =
-			((await storageService.getItemInternal("ShortcutSettingsStorage:state")) as any) || {};
-		const existingShortcuts = existingState.shortcuts || [];
+		const storedState = await storage.getItemInternal("ShortcutSettingsStorage:state");
+		const existingState = isRecord(storedState) ? storedState : {};
+		const existingShortcuts = Array.isArray(existingState.shortcuts)
+			? existingState.shortcuts
+			: [];
 
 		// Valid actions in the new system (camelCase)
 		const validActions = new Set([
@@ -770,7 +882,7 @@ async function importShortcuts(legacyShortcuts: any[], stats: ImportStats): Prom
 			(a, b) => a.order - b.order,
 		);
 
-		await storageService.setItemInternal("ShortcutSettingsStorage:state", {
+		await storage.setItemInternal("ShortcutSettingsStorage:state", {
 			shortcuts: updatedShortcuts,
 		});
 	} catch (error) {

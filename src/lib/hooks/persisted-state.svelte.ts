@@ -99,6 +99,10 @@ export class PersistedState<T extends StorageValue> {
 	#proxies = new WeakMap();
 	#isHydrated = $state(false);
 	#storeTimeoutId: ReturnType<typeof setTimeout> | null = null;
+	#idleCallbackId: number | null = null;
+	#storeGeneration = 0;
+	#flushChain: Promise<void> = Promise.resolve();
+	#hasLocalChanges = false;
 	#storeDebounceMs: number;
 	#debounce: boolean;
 
@@ -131,6 +135,17 @@ export class PersistedState<T extends StorageValue> {
 			return () => {
 				this.#update = undefined;
 				unsubscribe?.();
+				// Never leave a debounce/idle callback behind, and do not lose
+				// the last local change when the component is destroyed.
+				this.#cancelScheduledStore();
+				void this.#storage
+					?.setItemAsync(this.#key, this.#current ?? null)
+					.catch((error) => {
+						logger.error(
+							`Error when flushing persisted store "${this.#key}" on dispose`,
+							error,
+						);
+					});
 			};
 		});
 	}
@@ -167,7 +182,11 @@ export class PersistedState<T extends StorageValue> {
 			const electronStorage = this.#storage;
 			let existingValue = (await electronStorage?.getItemAsync(key)) as T | null;
 			if (existingValue == null) {
-				await electronStorage?.setItemAsync(key, initialValue);
+				// Do not clobber a local change made while hydration was in
+				// flight; the pending store already contains the newer value.
+				if (!this.#hasLocalChanges) {
+					await electronStorage?.setItemAsync(key, initialValue);
+				}
 				this.#isHydrated = true;
 				return;
 			}
@@ -188,10 +207,11 @@ export class PersistedState<T extends StorageValue> {
 				await electronStorage?.setItemAsync(key, existingValue);
 			}
 
-			if (!isEqual(existingValue, initialValue)) {
+			if (!this.#hasLocalChanges && !isEqual(existingValue, this.#current)) {
 				this.#current = existingValue;
 				this.#update?.();
 			}
+			this.#hasLocalChanges = false;
 			this.#isHydrated = true;
 		} catch (error) {
 			logger.error(
@@ -204,7 +224,10 @@ export class PersistedState<T extends StorageValue> {
 	}
 
 	#store(value: T | undefined | null): void {
+		this.#hasLocalChanges = true;
 		if (!this.#debounce) {
+			// Invalidate any idle/debounced callback from a previous store.
+			this.#storeGeneration++;
 			this.#storage?.setItemAsync(this.#key, value ?? null).catch((error) => {
 				logger.debug("Value", value);
 				logger.error(
@@ -218,10 +241,21 @@ export class PersistedState<T extends StorageValue> {
 		if (this.#storeTimeoutId !== null) {
 			clearTimeout(this.#storeTimeoutId);
 		}
+		if (this.#idleCallbackId !== null && typeof cancelIdleCallback !== "undefined") {
+			cancelIdleCallback(this.#idleCallbackId);
+			this.#idleCallbackId = null;
+		}
+
+		const generation = ++this.#storeGeneration;
 
 		// Set new debounced store
 		this.#storeTimeoutId = setTimeout(() => {
+			this.#storeTimeoutId = null;
+			if (generation !== this.#storeGeneration) return;
+
 			const write = () => {
+				this.#idleCallbackId = null;
+				if (generation !== this.#storeGeneration) return;
 				this.#storage?.setItemAsync(this.#key, value ?? null).catch((error) => {
 					logger.debug("Value", value);
 					logger.error(
@@ -231,23 +265,43 @@ export class PersistedState<T extends StorageValue> {
 				});
 			};
 			if (typeof requestIdleCallback !== "undefined") {
-				requestIdleCallback(write, { timeout: 1500 });
+				this.#idleCallbackId = requestIdleCallback(write, { timeout: 1500 });
 			} else {
 				write();
 			}
-			this.#storeTimeoutId = null;
 		}, this.#storeDebounceMs);
 	}
 
-	// Force immediate storage without debounce
-	async flush(): Promise<void> {
+	/** Cancel any pending debounce/idle store without writing. */
+	#cancelScheduledStore(): void {
+		this.#storeGeneration++;
 		if (this.#storeTimeoutId !== null) {
 			clearTimeout(this.#storeTimeoutId);
 			this.#storeTimeoutId = null;
 		}
-		await batcher.flush();
+		if (this.#idleCallbackId !== null && typeof cancelIdleCallback !== "undefined") {
+			cancelIdleCallback(this.#idleCallbackId);
+			this.#idleCallbackId = null;
+		}
+	}
+
+	// Force immediate storage without debounce
+	async flush(): Promise<void> {
+		this.#cancelScheduledStore();
+
+		// Capture the snapshot at call time. Concurrent flushes are chained so
+		// an earlier call can never write after a later one.
+		const snapshot = this.#current ?? null;
+		const run = this.#flushChain.then(async () => {
+			await batcher.flush();
+			await this.#storage?.setItemDirectAsync(this.#key, snapshot);
+		});
+		this.#flushChain = run.catch(() => {
+			// Error is reported by the owner of this flush call below.
+		});
+
 		try {
-			await this.#storage?.setItemDirectAsync(this.#key, this.#current ?? null);
+			await run;
 		} catch (error) {
 			logger.error(
 				`Error when flushing persisted store "${this.#key}" to Electron storage`,

@@ -21,13 +21,16 @@ export class LRUTabManager {
 			return [];
 		}
 
-		// 3. Sort by last access time (ascending -> oldest first)
-		evictableCandidates.sort((a, b) => a.lastAccessTime - b.lastAccessTime);
+		// 3. Sort by last access time (ascending -> oldest first). Clone the
+		// candidates so callers' metrics arrays are never mutated.
+		const sortedCandidates = [...evictableCandidates].sort(
+			(a, b) => a.lastAccessTime - b.lastAccessTime,
+		);
 
 		// 4. Determine how many to evict
-		const evictionCount = evictableCandidates.length - maxBackgroundTabs;
+		const evictionCount = sortedCandidates.length - maxBackgroundTabs;
 
 		// 5. Return the oldest N tabs
-		return evictableCandidates.slice(0, evictionCount).map((m) => m.tabId);
+		return sortedCandidates.slice(0, evictionCount).map((m) => m.tabId);
 	}
 }

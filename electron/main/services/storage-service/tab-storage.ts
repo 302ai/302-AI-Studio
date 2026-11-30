@@ -51,19 +51,24 @@ export class TabStorage extends StorageService<TabState> {
 
 	async getTabsByWindowId(windowId: string): Promise<Tab[] | null> {
 		const result = await this.getItemInternal("tab-bar-state");
-		return result ? result[windowId].tabs : null;
+		const tabs = result?.[windowId]?.tabs;
+		return Array.isArray(tabs) ? tabs : null;
 	}
 
 	async getAllTabs(): Promise<Tab[] | null> {
 		const result = await this.getItemInternal("tab-bar-state");
-		return result ? Object.values(result).flatMap((windowTabs) => windowTabs.tabs) : null;
+		if (!result) return null;
+		return Object.values(result).flatMap((windowTabs) =>
+			Array.isArray(windowTabs?.tabs) ? windowTabs.tabs : [],
+		);
 	}
 
 	async getActiveTabId(windowId: string): Promise<string | null> {
 		const result = await this.getItemInternal("tab-bar-state");
-		if (!result) return null;
+		const tabs = result?.[windowId]?.tabs;
+		if (!Array.isArray(tabs)) return null;
 
-		const activeTabId = result[windowId].tabs.find((t) => t.active)?.id;
+		const activeTabId = tabs.find((t) => t.active)?.id;
 		return activeTabId ?? null;
 	}
 
@@ -130,7 +135,14 @@ export class TabStorage extends StorageService<TabState> {
 			for (const windowTabs of Object.values(result)) {
 				const validTabs: Tab[] = [];
 
+				if (!Array.isArray(windowTabs?.tabs)) {
+					allWindowsTabs.push(validTabs);
+					continue;
+				}
 				for (const tab of windowTabs.tabs) {
+					if (!tab || typeof tab.id !== "string" || typeof tab.threadId !== "string") {
+						continue;
+					}
 					const isThreadValid = await this.validateThreadData(tab.threadId);
 					if (isThreadValid) {
 						validTabs.push(tab);
@@ -179,7 +191,9 @@ export class TabStorage extends StorageService<TabState> {
 		if (!state) return;
 
 		for (const windowId in state) {
-			const tab = state[windowId].tabs.find((t) => t.id === tabId);
+			const tabs = state[windowId]?.tabs;
+			if (!Array.isArray(tabs)) continue;
+			const tab = tabs.find((t) => t.id === tabId);
 			if (tab) {
 				Object.assign(tab, properties);
 				await this.setItemInternal("tab-bar-state", state);

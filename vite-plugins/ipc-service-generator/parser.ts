@@ -57,7 +57,14 @@ export class TypeScriptServiceParser {
 			files.push(...glob.sync(pattern));
 		});
 
-		return files.filter((file) => !file.includes(".d.ts"));
+		return files.filter(
+			(file) =>
+				!file.includes(".d.ts") &&
+				!file.endsWith(".test.ts") &&
+				!file.endsWith(".test.js") &&
+				!file.endsWith(".spec.ts") &&
+				!file.endsWith(".spec.js"),
+		);
 	}
 
 	private getServiceName(className: string): string {

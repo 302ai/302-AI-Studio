@@ -3,6 +3,7 @@ import { m } from "$lib/paraglide/messages";
 import { MAX_TABS_PER_WINDOW, NEW_TAB_THROTTLE_MS } from "@shared/constants/tab";
 import { createLogger } from "@shared/logger";
 import type { Tab, TabState, TabType } from "@shared/types";
+import { removeTabFromList } from "@shared/utils/tab-state-utils";
 import { throttle } from "es-toolkit";
 import { isNull, isUndefined } from "es-toolkit/predicate";
 import { match } from "ts-pattern";
@@ -174,51 +175,19 @@ class TabBarState {
 		tabId: string,
 		currentTabs: Tab[],
 	): Promise<string | null> {
-		const targetTab = currentTabs.find((t) => t.id === tabId);
-		if (!targetTab) return null;
+		const result = removeTabFromList(currentTabs, tabId);
+		if (result.removedIndex === -1) return null;
 
-		const isTargetTabActive = targetTab.active;
-		let remainingTabs: Tab[];
-		let newActiveTabId: string | null = null;
-
-		if (isTargetTabActive) {
-			// Find the removed tab index and create remaining tabs
-			const remainingTabsList: Tab[] = [];
-			let removedTabIndex = -1;
-
-			currentTabs.forEach((tab, i) => {
-				if (tab.id === tabId) {
-					removedTabIndex = i;
-				} else {
-					remainingTabsList.push({ ...tab, active: false });
-				}
-			});
-
-			if (remainingTabsList.length > 0) {
-				// Select new active tab
-				const newActiveIndex =
-					removedTabIndex < remainingTabsList.length
-						? removedTabIndex
-						: remainingTabsList.length - 1;
-				remainingTabsList[newActiveIndex].active = true;
-				newActiveTabId = remainingTabsList[newActiveIndex].id;
-			}
-
-			remainingTabs = remainingTabsList;
-		} else {
-			remainingTabs = currentTabs.filter((t) => t.id !== tabId);
-		}
-
-		if (remainingTabs.length > 0) {
-			this.#safeUpdateWindowTabs(this.#windowId, remainingTabs);
+		if (result.tabs.length > 0) {
+			this.#safeUpdateWindowTabs(this.#windowId, result.tabs);
 		}
 
 		// Activate new tab if needed
-		if (!isNull(newActiveTabId)) {
-			await tabService.handleActivateTab(newActiveTabId);
+		if (!isNull(result.newActiveTabId)) {
+			await tabService.handleActivateTab(result.newActiveTabId);
 		}
 
-		return newActiveTabId;
+		return result.newActiveTabId;
 	}
 
 	// ******************************* Public Methods ******************************* //
@@ -259,7 +228,9 @@ class TabBarState {
 		} catch (e) {
 			logger.warn("Failed to close tab:", e);
 		} finally {
-			await broadcastService.broadcastToAll("thread-list-updated", {});
+			await broadcastService
+				.broadcastToAll("thread-list-updated", {})
+				.catch((error) => logger.warn("Failed to broadcast tab close:", error));
 		}
 	}
 
@@ -326,7 +297,9 @@ class TabBarState {
 			content?: string,
 			previewId?: string,
 		) => {
-			this.#doHandleNewTab(title, type, active, href, content, previewId);
+			void this.#doHandleNewTab(title, type, active, href, content, previewId).catch(
+				(error) => logger.error("Failed to create tab:", error),
+			);
 		},
 		NEW_TAB_THROTTLE_MS,
 		{ edges: ["leading"] },
@@ -413,11 +386,11 @@ class TabBarState {
 
 	handleNewTabForExistingThread = throttle(
 		(threadId: string, initialSearchQuery?: string, initialSearchResultIds?: string[]) => {
-			this.#doHandleNewTabForExistingThread(
+			void this.#doHandleNewTabForExistingThread(
 				threadId,
 				initialSearchQuery,
 				initialSearchResultIds,
-			);
+			).catch((error) => logger.error("Failed to open existing thread tab:", error));
 		},
 		NEW_TAB_THROTTLE_MS,
 		{ edges: ["leading"] },

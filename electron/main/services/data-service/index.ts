@@ -7,21 +7,60 @@ import archiver from "archiver";
 import { type IpcMainInvokeEvent, app, dialog } from "electron";
 import extract from "extract-zip";
 import { createWriteStream, existsSync } from "fs";
-import { cp, mkdir, readdir, readFile, rm, writeFile } from "fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "fs/promises";
+import { tmpdir } from "os";
 import { join } from "path";
 import { userDataManager } from "../app-service/user-data-manager";
+import {
+	getAllFiles as listFilesRecursively,
+	isValidZipSignature,
+	mergeDirectories as mergeDirectoriesInto,
+	safeRestoreDirectory,
+} from "./backup-utils";
 import { importLegacyJson } from "./legacy-import";
+
+export interface DataServiceOptions {
+	/** Override for tests. Defaults to the app storage directory. */
+	storagePath?: string;
+	/** Override for tests. Defaults to userDataManager's backup directory. */
+	backupDirectory?: string;
+}
 
 export class DataService {
 	private storagePath: string;
+	private readonly backupDirectoryOverride?: string;
+	/**
+	 * Import/restore operations mutate the same storage directory and backup
+	 * area. Serialize them so two concurrent operations cannot snapshot each
+	 * other's half-applied state.
+	 */
+	private operationChain: Promise<void> = Promise.resolve();
 
-	constructor() {
-		this.storagePath = isDev
-			? join(process.cwd(), "storage")
-			: join(userDataManager.storagePath, "storage");
+	constructor(options: DataServiceOptions = {}) {
+		this.storagePath =
+			options.storagePath ??
+			(isDev ? join(process.cwd(), "storage") : join(userDataManager.storagePath, "storage"));
+		this.backupDirectoryOverride = options.backupDirectory;
+	}
+
+	private getBackupDirectory(): string {
+		return this.backupDirectoryOverride ?? userDataManager.getBackupDirectory();
+	}
+
+	private runExclusive<T>(task: () => Promise<T>): Promise<T> {
+		const run = this.operationChain.then(task);
+		this.operationChain = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
 	}
 
 	async importLegacyJson(_event: IpcMainInvokeEvent): Promise<ImportResult> {
+		return await this.runExclusive(() => this.performImportLegacyJson());
+	}
+
+	private async performImportLegacyJson(): Promise<ImportResult> {
 		try {
 			const storagePath = this.storagePath;
 
@@ -43,10 +82,14 @@ export class DataService {
 					};
 				}
 
+				// A non-success result may still have partially written data
+				// (e.g. a cancelled dialog is harmless, but a validation error
+				// after writes is not). Roll back to the pre-import snapshot.
+				await this.rollbackImport(backupPath, storagePath, true);
 				return result;
 			} catch (error) {
 				// Restore backup on error
-				await this.restoreBackup(backupPath, storagePath);
+				await this.rollbackImport(backupPath, storagePath, false);
 				throw error;
 			}
 		} catch (error) {
@@ -94,9 +137,6 @@ export class DataService {
 	 */
 	async importStorage(_event: IpcMainInvokeEvent): Promise<ImportResult> {
 		try {
-			// Get storage path
-			const storagePath = this.storagePath;
-
 			// Show open dialog
 			const { canceled, filePaths } = await dialog.showOpenDialog({
 				title: "Import Storage Data",
@@ -111,46 +151,57 @@ export class DataService {
 				};
 			}
 
-			const zipPath = filePaths[0];
-
-			// Create backup of current storage to the backups directory
-			const backupPath = await this.createBackupToDirectory(storagePath);
-
-			try {
-				// Validate zip file
-				const isValid = await this.validateZipFile(zipPath);
-				if (!isValid) {
-					// Restore backup if validation fails
-					await this.restoreBackup(backupPath, storagePath);
-					return {
-						success: false,
-						message: "Invalid backup file format",
-					};
-				}
-
-				// Extract and merge data
-				const importedFiles = await this.extractAndMergeData(zipPath, storagePath);
-
-				// Clean up old backups (keep last 5)
-				userDataManager.cleanupOldBackups(5);
-
-				return {
-					success: true,
-					message: `Successfully imported ${importedFiles} files. A backup was created before import.`,
-					importedFiles,
-					backupPath,
-				};
-			} catch (error) {
-				// Restore backup on error
-				await this.restoreBackup(backupPath, storagePath);
-				throw error;
-			}
+			return await this.importStorageFromPath(filePaths[0]);
 		} catch (error) {
 			logger.error("Failed to import storage:", error);
 			return {
 				success: false,
 				message: error instanceof Error ? error.message : "Unknown error occurred",
 			};
+		}
+	}
+
+	/**
+	 * Import a storage zip from a known path. Public for automation tests; not
+	 * an IPC method because it has no `_event` parameter.
+	 */
+	async importStorageFromPath(zipPath: string): Promise<ImportResult> {
+		return await this.runExclusive(() => this.performImportStorageFromPath(zipPath));
+	}
+
+	private async performImportStorageFromPath(zipPath: string): Promise<ImportResult> {
+		const storagePath = this.storagePath;
+
+		// Create backup of current storage to the backups directory
+		const backupPath = await this.createBackupToDirectory(storagePath);
+
+		try {
+			// Validate zip file
+			const isValid = await this.validateZipFile(zipPath);
+			if (!isValid) {
+				await this.rollbackImport(backupPath, storagePath, true);
+				return {
+					success: false,
+					message: "Invalid backup file format",
+				};
+			}
+
+			// Extract and merge data
+			const importedFiles = await this.extractAndMergeData(zipPath, storagePath);
+
+			// Clean up old backups (keep last 5)
+			userDataManager.cleanupOldBackups(5);
+
+			return {
+				success: true,
+				message: `Successfully imported ${importedFiles} files. A backup was created before import.`,
+				importedFiles,
+				backupPath,
+			};
+		} catch (error) {
+			// Restore backup on error
+			await this.rollbackImport(backupPath, storagePath, false);
+			throw error;
 		}
 	}
 
@@ -166,42 +217,55 @@ export class DataService {
 	 */
 	async restoreFromBackup(_event: IpcMainInvokeEvent, backupPath: string): Promise<ImportResult> {
 		try {
-			const storagePath = this.storagePath;
-
-			// Validate backup exists
-			if (!existsSync(backupPath)) {
-				return {
-					success: false,
-					message: "Backup not found",
-				};
-			}
-
-			// Create a backup of current state before restoring
-			const preRestoreBackup = await this.createBackupToDirectory(storagePath);
-
-			try {
-				// Restore from backup
-				await this.restoreBackup(backupPath, storagePath);
-
-				// Clean up old backups
-				userDataManager.cleanupOldBackups(5);
-
-				return {
-					success: true,
-					message: "Successfully restored from backup",
-					backupPath: preRestoreBackup,
-				};
-			} catch (error) {
-				// If restore fails, restore the pre-restore backup
-				await this.restoreBackup(preRestoreBackup, storagePath);
-				throw error;
-			}
+			return await this.restoreFromBackupPath(backupPath);
 		} catch (error) {
 			logger.error("Failed to restore from backup:", error);
 			return {
 				success: false,
 				message: error instanceof Error ? error.message : "Unknown error occurred",
 			};
+		}
+	}
+
+	/** Restore from a known backup path (public for automation tests). */
+	async restoreFromBackupPath(backupPath: string): Promise<ImportResult> {
+		return await this.runExclusive(() => this.performRestoreFromBackupPath(backupPath));
+	}
+
+	private async performRestoreFromBackupPath(backupPath: string): Promise<ImportResult> {
+		const storagePath = this.storagePath;
+
+		// Validate backup exists
+		if (!existsSync(backupPath)) {
+			return {
+				success: false,
+				message: "Backup not found",
+			};
+		}
+
+		// Create a backup of current state before restoring
+		const preRestoreBackup = await this.createBackupToDirectory(storagePath);
+
+		try {
+			// Restore from backup
+			await this.restoreBackup(backupPath, storagePath);
+
+			// Clean up old backups
+			userDataManager.cleanupOldBackups(5);
+
+			return {
+				success: true,
+				message: "Successfully restored from backup",
+				backupPath: preRestoreBackup,
+			};
+		} catch (error) {
+			// If restore fails, restore the pre-restore backup
+			try {
+				await this.restoreBackup(preRestoreBackup, storagePath);
+			} catch (rollbackError) {
+				logger.error("Failed to roll back to pre-restore backup:", rollbackError);
+			}
+			throw error;
 		}
 	}
 
@@ -249,10 +313,16 @@ export class DataService {
 	 */
 	private async createBackupToDirectory(storagePath: string): Promise<string> {
 		const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-		const backupDir = userDataManager.getBackupDirectory();
+		const backupDir = this.getBackupDirectory();
 		const backupPath = join(backupDir, `backup_${timestamp}`);
 
-		await cp(storagePath, backupPath, { recursive: true });
+		await mkdir(backupDir, { recursive: true });
+		if (existsSync(storagePath)) {
+			await cp(storagePath, backupPath, { recursive: true });
+		} else {
+			// Fresh install: an empty backup is still a valid rollback target.
+			await mkdir(backupPath, { recursive: true });
+		}
 		logger.debug(`Backup created at: ${backupPath}`);
 
 		return backupPath;
@@ -263,10 +333,7 @@ export class DataService {
 	 */
 	private async restoreBackup(backupPath: string, storagePath: string): Promise<void> {
 		try {
-			// Remove current storage
-			await rm(storagePath, { recursive: true, force: true });
-			// Restore from backup
-			await cp(backupPath, storagePath, { recursive: true });
+			await safeRestoreDirectory(backupPath, storagePath);
 			logger.info("Storage restored from backup");
 		} catch (error) {
 			logger.error("Failed to restore backup:", error);
@@ -275,48 +342,66 @@ export class DataService {
 	}
 
 	/**
-	 * Validate that the zip file contains valid storage structure
+	 * Roll back to the pre-import backup. When the restore succeeds the
+	 * temporary backup is removed (unless `keepBackup` is requested).
+	 * A failed restore leaves both the backup and the staging copy on disk.
 	 */
-	private async validateZipFile(zipPath: string): Promise<boolean> {
+	private async rollbackImport(
+		backupPath: string,
+		storagePath: string,
+		keepBackup: boolean,
+	): Promise<void> {
 		try {
-			// Simple validation: just check if it's a valid zip file
-			// by trying to read it
-			await readFile(zipPath);
-			return true;
+			await this.restoreBackup(backupPath, storagePath);
 		} catch (error) {
-			logger.error("Invalid zip file:", error);
-			return false;
+			logger.error("Rollback failed; keeping backup for recovery:", error);
+			return;
+		}
+
+		if (keepBackup) return;
+		try {
+			await rm(backupPath, { recursive: true, force: true });
+		} catch (error) {
+			logger.warn(`Failed to remove temporary import backup ${backupPath}:`, error);
 		}
 	}
 
 	/**
-	 * Extract zip and merge with existing data
+	 * Validate that the zip file contains valid storage structure
+	 */
+	private async validateZipFile(zipPath: string): Promise<boolean> {
+		const valid = await isValidZipSignature(zipPath);
+		if (!valid) {
+			logger.error(`Invalid zip file: ${zipPath}`);
+		}
+		return valid;
+	}
+
+	/**
+	 * Extract zip and merge with existing data. Extraction happens outside the
+	 * storage directory so a failed import can never leave scratch files (or
+	 * recursively include itself in the next export).
 	 */
 	private async extractAndMergeData(zipPath: string, storagePath: string): Promise<number> {
-		const tempExtractPath = join(storagePath, "_temp_import");
+		const tempExtractPath = await mkdtemp(join(tmpdir(), "302ai-storage-import-"));
 
 		try {
-			// Create temp directory
-			await mkdir(tempExtractPath, { recursive: true });
-
 			// Extract zip to temp location
 			await this.extractZip(zipPath, tempExtractPath);
 
 			// Count files in temp directory
-			const files = await this.getAllFiles(tempExtractPath);
+			const files = await listFilesRecursively(tempExtractPath);
 			const importedFiles = files.length;
 
 			// Merge: copy all files from temp to storage (overwrites existing)
-			await this.mergeDirectories(tempExtractPath, storagePath);
-
-			// Clean up temp directory
-			await rm(tempExtractPath, { recursive: true, force: true });
+			await mergeDirectoriesInto(tempExtractPath, storagePath);
 
 			return importedFiles;
-		} catch (error) {
-			// Clean up temp directory on error
-			await rm(tempExtractPath, { recursive: true, force: true });
-			throw error;
+		} finally {
+			// Always remove the scratch directory, including on failure.
+			await rm(tempExtractPath, { recursive: true, force: true }).catch((error) => {
+				logger.warn(`Failed to clean up import directory ${tempExtractPath}:`, error);
+			});
 		}
 	}
 
@@ -329,51 +414,6 @@ export class DataService {
 		} catch (error) {
 			logger.error("Failed to extract zip:", error);
 			throw error;
-		}
-	}
-
-	/**
-	 * Get all files recursively from a directory
-	 */
-	private async getAllFiles(dirPath: string): Promise<string[]> {
-		const files: string[] = [];
-
-		async function walk(dir: string) {
-			const entries = await readdir(dir, { withFileTypes: true });
-
-			for (const entry of entries) {
-				const fullPath = join(dir, entry.name);
-				if (entry.isDirectory()) {
-					await walk(fullPath);
-				} else {
-					files.push(fullPath);
-				}
-			}
-		}
-
-		await walk(dirPath);
-		return files;
-	}
-
-	/**
-	 * Merge directories: copy all files from source to dest
-	 */
-	private async mergeDirectories(source: string, dest: string): Promise<void> {
-		const entries = await readdir(source, { withFileTypes: true });
-
-		for (const entry of entries) {
-			const sourcePath = join(source, entry.name);
-			const destPath = join(dest, entry.name);
-
-			if (entry.isDirectory()) {
-				// Create directory if it doesn't exist
-				await mkdir(destPath, { recursive: true });
-				// Recursively merge subdirectories
-				await this.mergeDirectories(sourcePath, destPath);
-			} else {
-				// Copy file (overwrites if exists)
-				await cp(sourcePath, destPath);
-			}
 		}
 	}
 

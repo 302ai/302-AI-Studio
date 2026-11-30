@@ -11,7 +11,9 @@ import { ShortcutEngine } from "./engine";
 
 export class ShortcutService {
 	private engine: ShortcutEngine;
-	private keyPressedListenerSetup = false;
+	private keyPressedListener:
+		| ((event: Electron.IpcMainEvent, keyEvent: ShortcutKeyPressEvent) => void)
+		| null = null;
 
 	constructor() {
 		this.engine = new ShortcutEngine();
@@ -23,9 +25,8 @@ export class ShortcutService {
 		});
 
 		// Setup key-pressed listener only once
-		if (!this.keyPressedListenerSetup) {
+		if (!this.keyPressedListener) {
 			this.setupKeyPressedListener();
-			this.keyPressedListenerSetup = true;
 		}
 
 		const allWebContents = webContents.getAllWebContents();
@@ -37,10 +38,12 @@ export class ShortcutService {
 	}
 
 	private setupKeyPressedListener(): void {
-		ipcMain.on("shortcut:key-pressed", (_event, keyEvent: ShortcutKeyPressEvent) => {
+		const listener = (_event: Electron.IpcMainEvent, keyEvent: ShortcutKeyPressEvent) => {
 			// Handle key press from renderer (especially for webview scope)
 			this.engine.handleKeyPressed(keyEvent);
-		});
+		};
+		this.keyPressedListener = listener;
+		ipcMain.on("shortcut:key-pressed", listener);
 	}
 
 	async updateShortcuts(event: IpcMainInvokeEvent, shortcuts: ShortcutBinding[]): Promise<void> {
@@ -48,7 +51,7 @@ export class ShortcutService {
 
 		const allWebContents = webContents.getAllWebContents();
 		allWebContents.forEach((wc) => {
-			if (wc !== event.sender && !wc.isDestroyed()) {
+			if (wc.id !== event.sender.id && !wc.isDestroyed()) {
 				wc.send("shortcut:sync", this.engine.getSyncInfo());
 			}
 		});
@@ -64,6 +67,15 @@ export class ShortcutService {
 
 	getEngine(): ShortcutEngine {
 		return this.engine;
+	}
+
+	/** Remove IPC listeners and OS-level registrations (app quit/tests). */
+	dispose(): void {
+		if (this.keyPressedListener) {
+			ipcMain.removeListener("shortcut:key-pressed", this.keyPressedListener);
+			this.keyPressedListener = null;
+		}
+		this.engine.dispose();
 	}
 }
 

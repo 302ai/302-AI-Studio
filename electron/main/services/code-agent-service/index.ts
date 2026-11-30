@@ -19,6 +19,7 @@ import fs from "fs";
 import path from "path";
 import { getRuntimeComposeDir } from "../../utils/local-vibe-utils";
 import { emitter } from "../broadcast-service";
+import { resolveWorkspaceChild } from "./workspace-paths";
 import { storageService } from "../storage-service";
 import {
 	claudeCodeSandboxStorage,
@@ -629,12 +630,11 @@ export class CodeAgentService {
 	): Promise<{ success: boolean; error?: string }> {
 		const workspaceDir = path.join(getRuntimeComposeDir(), "workspace");
 
-		// Prevent directory traversal
-		const safeSubPath = subPath.replace(/\.\./g, "");
-		const targetDir = path.join(workspaceDir, safeSubPath);
-
-		// Safety: ensure targetDir is actually inside workspaceDir
-		if (!targetDir.startsWith(workspaceDir)) {
+		// Reject absolute paths, traversal segments and any resolved target
+		// that is not a strict child of the workspace (path.relative, not a
+		// string prefix, so sibling dirs like workspace-evil are blocked).
+		const targetDir = resolveWorkspaceChild(workspaceDir, subPath);
+		if (!targetDir) {
 			logger.error("Path traversal attempt blocked:", subPath);
 			return { success: false, error: "Invalid path" };
 		}
@@ -664,14 +664,9 @@ export class CodeAgentService {
 	): Promise<{ success: boolean; error?: string }> {
 		const workspaceDir = path.join(getRuntimeComposeDir(), "workspace");
 
-		// Prevent directory traversal
-		const safeOldPath = oldSubPath.replace(/\.\./g, "");
-		const safeNewPath = newSubPath.replace(/\.\./g, "");
-		const oldDir = path.join(workspaceDir, safeOldPath);
-		const newDir = path.join(workspaceDir, safeNewPath);
-
-		// Safety: ensure both paths are inside workspaceDir
-		if (!oldDir.startsWith(workspaceDir) || !newDir.startsWith(workspaceDir)) {
+		const oldDir = resolveWorkspaceChild(workspaceDir, oldSubPath);
+		const newDir = resolveWorkspaceChild(workspaceDir, newSubPath);
+		if (!oldDir || !newDir) {
 			logger.error("Path traversal attempt blocked:", oldSubPath, newSubPath);
 			return { success: false, error: "Invalid path" };
 		}

@@ -18,6 +18,13 @@ export function createMigrate<T extends StorageValue = StorageValue>(
 	migrations: MigrationMap<T>,
 ): MigrateFunction<T> {
 	return function migrate(persistedState: any, currentVersion: number): T {
+		// Treat primitives in object-shaped state files as a corrupt/empty
+		// state and let migrations rebuild defaults.
+		if (persistedState !== null && typeof persistedState !== "object") {
+			logger.warn(`[Migration] Ignoring malformed ${typeof persistedState} persisted state`);
+			persistedState = null;
+		}
+
 		if (!persistedState || typeof persistedState !== "object") {
 			logger.debug(
 				"[Migration] No persisted state found, running migration for null/undefined state",

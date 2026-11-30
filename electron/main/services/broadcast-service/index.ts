@@ -30,8 +30,17 @@ export class BroadcastService {
 	): Promise<void> {
 		const allWebContents = webContents.getAllWebContents();
 		allWebContents
-			.filter((wc) => wc.id !== sourceWebContentsId)
-			.forEach((webContent) => webContent.send(sendKey, syncValue));
+			.filter((wc) => wc.id !== sourceWebContentsId && !wc.isDestroyed())
+			.forEach((webContent) => {
+				try {
+					webContent.send(sendKey, syncValue);
+				} catch (error) {
+					logger.error(
+						`Failed to broadcast ${sendKey} to webContents ${webContent.id}:`,
+						error,
+					);
+				}
+			});
 	}
 
 	/**
@@ -69,12 +78,11 @@ export class BroadcastService {
 	broadcastChannelToAll(channel: string, data?: any): void {
 		const allWebContents = webContents.getAllWebContents();
 		allWebContents.forEach((wc) => {
-			if (!wc.isDestroyed()) {
-				try {
-					wc.send(channel, data);
-				} catch (error) {
-					logger.error(`Failed to broadcast ${channel} to webContents ${wc.id}:`, error);
-				}
+			if (wc.isDestroyed()) return;
+			try {
+				wc.send(channel, data);
+			} catch (error) {
+				logger.error(`Failed to broadcast ${channel} to webContents ${wc.id}:`, error);
 			}
 		});
 	}
@@ -85,6 +93,7 @@ export class BroadcastService {
 		data: any,
 		sourceWebContentsId: number,
 	): void {
+		if (webContents.isDestroyed()) return;
 		try {
 			webContents.send("broadcast-event", {
 				broadcastEvent,

@@ -9,14 +9,20 @@ import { userDataManager } from "../app-service/user-data-manager";
 import { emitter } from "../broadcast-service";
 import { GlobalStorageWatcher } from "./global-storage-watcher";
 import { getStorageVersion, setStorageVersion } from "./migration-utils";
+import { SingleFlight } from "./single-flight";
+import { UpdateSourceTracker } from "./update-source-tracker";
 
 const logger = createLogger("services");
+
+const isRecordLike = (value: unknown): value is Record<string, unknown> =>
+	typeof value === "object" && value !== null;
 
 export class StorageService<T extends StorageValue> {
 	protected storage;
 	protected watches = new Map<string, () => void>();
 	protected migrationConfig?: MigrationConfig<T>;
-	protected lastUpdateSource = new Map<string, number>();
+	protected updateSources = new UpdateSourceTracker();
+	private readonly migrationFlights = new SingleFlight();
 	/** Storage key to eagerly migrate at startup. Set by subclasses with migrations. */
 	protected migrationKey?: string;
 
@@ -69,7 +75,7 @@ export class StorageService<T extends StorageValue> {
 		const versionedValue = this.addVersionIfNeeded(value);
 		const jsonKey = this.ensureJsonExtension(key);
 
-		this.lastUpdateSource.set(jsonKey, event.sender.id);
+		this.updateSources.record(jsonKey, event.sender.id);
 
 		await this.storage.setItem(jsonKey, versionedValue);
 	}
@@ -133,7 +139,7 @@ export class StorageService<T extends StorageValue> {
 		}));
 
 		formattedItems.forEach((item) => {
-			this.lastUpdateSource.set(item.key, event.sender.id);
+			this.updateSources.record(item.key, event.sender.id);
 		});
 
 		await this.storage.setItems(formattedItems);
@@ -146,7 +152,13 @@ export class StorageService<T extends StorageValue> {
 
 		const unsubscribe = StorageService.globalWatcher!.subscribe(jsonKey, async (_key) => {
 			const sendKey = watchKey;
-			const sourceWebContentsId = this.lastUpdateSource.get(jsonKey) ?? -1;
+
+			// Consume the origin BEFORE awaiting the read. If another renderer
+			// writes this key while the read is in flight, its fresh origin
+			// entry must remain for the next watcher callback. Deleting after
+			// the await used to erase the newer source and broadcast the value
+			// back to the original writer, causing multi-window echo loops.
+			const sourceWebContentsId = this.updateSources.consume(jsonKey);
 
 			const syncValue = await this.getItemInternal(watchKey);
 			if (syncValue !== null) {
@@ -156,8 +168,6 @@ export class StorageService<T extends StorageValue> {
 					sourceWebContentsId,
 				});
 			}
-
-			this.lastUpdateSource.delete(jsonKey);
 		});
 
 		this.watches.set(watchKey, unsubscribe);
@@ -172,6 +182,11 @@ export class StorageService<T extends StorageValue> {
 	}
 
 	async dispose(): Promise<void> {
+		for (const unwatch of this.watches.values()) {
+			unwatch();
+		}
+		this.watches.clear();
+		this.updateSources.clearAll();
 		await this.storage.dispose();
 	}
 
@@ -181,15 +196,14 @@ export class StorageService<T extends StorageValue> {
 			const value = await this.storage.getItem<T>(this.ensureJsonExtension(key));
 			return await this.migrateIfNeeded(key, value);
 		} catch (error) {
-			// Handle JSON parsing errors from corrupted files
-			if (error instanceof SyntaxError) {
-				logger.error(
-					`Failed to parse storage file "${key}": ${error.message}. The file may be corrupted.`,
-				);
-				return null;
-			}
-			// Re-throw other errors
-			throw error;
+			// Corrupted / half-written JSON files must not crash callers. Treat
+			// them as missing so the app can rebuild defaults on the next write.
+			logger.error(
+				`Failed to read storage file "${key}": ${
+					error instanceof Error ? error.message : String(error)
+				}. The file may be corrupted.`,
+			);
+			return null;
 		}
 	}
 
@@ -215,35 +229,62 @@ export class StorageService<T extends StorageValue> {
 			return value;
 		}
 
-		try {
-			const currentVersion = this.migrationConfig.version;
-			const persistedVersion = getStorageVersion(value);
+		const migrationConfig = this.migrationConfig;
+		const currentVersion = migrationConfig.version;
 
-			if (persistedVersion === currentVersion) {
-				return value;
-			}
+		// A primitive where an object-shaped state is expected is malformed.
+		// Returning null forces the caller to fall back to defaults instead of
+		// running migrations against a bogus shape.
+		if (!isRecordLike(value)) {
+			logger.warn(`Ignoring malformed storage value for key "${key}"`);
+			return null;
+		}
 
-			if (this.migrationConfig.debug) {
-				logger.debug(`Migrating from version ${persistedVersion} to ${currentVersion}`);
-			}
-
-			const migratedValue = this.migrationConfig.migrate(value, currentVersion);
-
-			// 保存迁移后的数据回原位置
-			if (migratedValue !== value) {
-				await this.storage.setItem(this.ensureJsonExtension(key), migratedValue);
-				if (this.migrationConfig.debug) {
-					logger.info(`Migration completed and saved for key: ${key}`);
-				}
-			}
-
-			return migratedValue;
-		} catch (error) {
-			if (this.migrationConfig.debug) {
-				logger.error("Migration failed:", error);
-			}
+		const persistedVersion = getStorageVersion(value);
+		if (persistedVersion === currentVersion) {
 			return value;
 		}
+
+		const jsonKey = this.ensureJsonExtension(key);
+
+		// Concurrent reads of the same legacy value share one migration/write.
+		return await this.migrationFlights.run(jsonKey, async () => {
+			try {
+				if (migrationConfig.debug) {
+					logger.debug(`Migrating from version ${persistedVersion} to ${currentVersion}`);
+				}
+
+				const migratedValue = migrationConfig.migrate(value, currentVersion);
+
+				if (!isRecordLike(migratedValue)) {
+					logger.warn(`Migration produced an invalid value for key "${key}"`);
+					return null;
+				}
+
+				// Do not clobber a newer write that landed while migration ran.
+				const latestValue = await this.storage.getItem<T>(jsonKey);
+				if (latestValue && getStorageVersion(latestValue) === currentVersion) {
+					return latestValue;
+				}
+
+				// 保存迁移后的数据回原位置
+				if (migratedValue !== value) {
+					await this.storage.setItem(jsonKey, migratedValue);
+					if (migrationConfig.debug) {
+						logger.info(`Migration completed and saved for key: ${key}`);
+					}
+				}
+
+				return migratedValue;
+			} catch (error) {
+				if (migrationConfig.debug) {
+					logger.error("Migration failed:", error);
+				}
+				// Keep the app usable with the legacy value if the migration is
+				// broken; the next write will persist the current version.
+				return value;
+			}
+		});
 	}
 
 	protected addVersionIfNeeded(value: T): T {

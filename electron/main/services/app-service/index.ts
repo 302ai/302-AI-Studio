@@ -10,9 +10,17 @@ import {
 	type IpcMainInvokeEvent,
 } from "electron";
 import extract from "extract-zip";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "fs/promises";
-import { join, resolve } from "path";
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "fs/promises";
+import { basename, join, resolve } from "path";
 import { CONFIG, isMac, UNSUPPORTED_INJECTING_THEME } from "../../constants";
+import {
+	assertPathInside,
+	assertTreeContained,
+	isSymbolicLink,
+	resolveSafeChildPath,
+	resolveTempCleanupBase,
+	sanitizeFileComponent,
+} from "../../utils/path-safety";
 import { getCustomUserAgentFragment } from "../../utils/user-agent";
 import { themeStorage } from "../storage-service/theme-storage";
 
@@ -266,32 +274,36 @@ export class AppService {
 		zipData: ArrayBuffer,
 		originalFileName?: string,
 	): Promise<string> {
+		const tempDir = app.getPath("temp");
+		const timestamp = Date.now();
+		const baseName = resolveSafeChildPath(
+			tempDir,
+			originalFileName?.replace(/\.zip$/i, ""),
+			`skill-download-${timestamp}`,
+		);
+		if (!baseName) {
+			throw new Error("Invalid archive name");
+		}
+		const extractionName = basename(baseName);
+		const zipPath = join(tempDir, `${extractionName}.zip`);
+		const extractPath = baseName;
+		assertPathInside(tempDir, extractPath, "extraction path");
+		assertPathInside(tempDir, zipPath, "zip path");
+
 		try {
-			const tempDir = app.getPath("temp");
-			const timestamp = Date.now();
-
-			// Sanitize original file name if provided
-			const baseName = originalFileName
-				? originalFileName.replace(/\.zip$/i, "").replace(/[<>:"/\\|?*]/g, "_")
-				: `skill-download-${timestamp}`;
-
-			const zipFileName = `${baseName}.zip`;
-			const zipPath = join(tempDir, zipFileName);
-			const extractPath = join(tempDir, baseName);
-
 			logger.debug(`[extractZipBlob] zipPath: ${zipPath}, extractPath: ${extractPath}`);
 
 			// Write zip file
 			await writeFile(zipPath, Buffer.from(zipData));
 			logger.debug(`[extractZipBlob] ZIP file written, size: ${zipData.byteLength} bytes`);
 
-			// Clean existing directory before extraction to avoid stale files
-			try {
-				await rm(extractPath, { recursive: true, force: true });
-				logger.debug(`[extractZipBlob] Cleaned existing directory`);
-			} catch {
-				// Directory might not exist, ignore error
+			// Clean existing directory before extraction to avoid stale files.
+			// Refuse symlink targets so rm/empty cannot escape the temp root.
+			if (await isSymbolicLink(extractPath)) {
+				throw new Error("Refusing to extract into a symlinked directory");
 			}
+			await rm(extractPath, { recursive: true, force: true });
+			logger.debug(`[extractZipBlob] Cleaned existing directory`);
 
 			// Create extract directory
 			await mkdir(extractPath, { recursive: true });
@@ -299,6 +311,9 @@ export class AppService {
 			// Extract
 			await this.extractZip(zipPath, extractPath);
 			logger.debug(`[extractZipBlob] Extraction completed`);
+
+			// Reject archives whose entries/symlinks escape the extraction root.
+			await assertTreeContained(extractPath);
 
 			// Verify extraction by listing files
 			const extractedFiles = await readdir(extractPath);
@@ -308,13 +323,13 @@ export class AppService {
 				logger.warn(`[extractZipBlob] Warning: No files extracted to ${extractPath}`);
 			}
 
-			// Cleanup zip file
-			await rm(zipPath, { force: true });
-
 			return extractPath;
 		} catch (error) {
 			logger.error("Failed to extract zip blob:", error);
 			throw error;
+		} finally {
+			// Always cleanup the intermediate archive, including failures.
+			await rm(zipPath, { force: true }).catch(() => {});
 		}
 	}
 
@@ -323,10 +338,12 @@ export class AppService {
 	 */
 	async scanDirectory(_event: IpcMainInvokeEvent, dirPath: string): Promise<FileNode> {
 		try {
-			const stats = await stat(dirPath);
+			// lstat avoids following symlinked directories (which could loop
+			// or expose paths outside the selected workspace).
+			const stats = await lstat(dirPath);
 			const name = dirPath.split(/[/\\]/).pop() || "";
 
-			if (!stats.isDirectory()) {
+			if (stats.isSymbolicLink() || !stats.isDirectory()) {
 				return {
 					name,
 					path: dirPath,
@@ -476,36 +493,39 @@ export class AppService {
 			const { createWriteStream } = await import("fs");
 
 			const tempDir = app.getPath("temp");
-			const zipPath = join(tempDir, `${zipName}.zip`);
+			const safeZipName = sanitizeFileComponent(zipName, `archive-${Date.now()}`);
+			const zipPath = join(tempDir, `${safeZipName}.zip`);
+			assertPathInside(tempDir, zipPath, "zip path");
 
-			// Create a write stream for the zip file
-			const output = createWriteStream(zipPath);
-			const archive = archiver.default("zip", { zlib: { level: 9 } });
+			try {
+				// Create a write stream for the zip file
+				const output = createWriteStream(zipPath);
+				const archive = archiver.default("zip", { zlib: { level: 9 } });
 
-			// Pipe archive data to the file
-			const archivePromise = new Promise<void>((resolve, reject) => {
-				output.on("close", () => resolve());
-				archive.on("error", (err) => reject(err));
-			});
+				// Pipe archive data to the file
+				const archivePromise = new Promise<void>((resolve, reject) => {
+					output.on("close", () => resolve());
+					archive.on("error", (err) => reject(err));
+				});
 
-			archive.pipe(output);
+				archive.pipe(output);
 
-			// Add the directory contents under the zipName folder
-			archive.directory(dirPath, zipName);
+				// Add the directory contents under the zipName folder
+				archive.directory(dirPath, safeZipName);
 
-			await archive.finalize();
-			await archivePromise;
+				await archive.finalize();
+				await archivePromise;
 
-			// Read the zip file as ArrayBuffer
-			const zipBuffer = await readFile(zipPath);
+				// Read the zip file as ArrayBuffer
+				const zipBuffer = await readFile(zipPath);
 
-			// Cleanup the temp zip file
-			await rm(zipPath, { force: true });
-
-			return (zipBuffer.buffer as ArrayBuffer).slice(
-				zipBuffer.byteOffset,
-				zipBuffer.byteOffset + zipBuffer.byteLength,
-			);
+				return (zipBuffer.buffer as ArrayBuffer).slice(
+					zipBuffer.byteOffset,
+					zipBuffer.byteOffset + zipBuffer.byteLength,
+				);
+			} finally {
+				await rm(zipPath, { force: true }).catch(() => {});
+			}
 		} catch (error) {
 			logger.error("Failed to zip directory:", error);
 			throw error;
@@ -541,8 +561,11 @@ export class AppService {
 			const timestamp = Date.now();
 			const baseDirName = `skill-manual-${timestamp}`;
 			const basePath = join(tempDir, baseDirName);
-			const rootPath = join(basePath, skillName || "new-skill");
+			const rootPath =
+				resolveSafeChildPath(basePath, skillName, "new-skill") ??
+				join(basePath, "new-skill");
 			const skillMdPath = join(rootPath, "SKILL.md");
+			assertPathInside(basePath, rootPath, "skill preview path");
 
 			logger.debug(`[createSkillTempDir] Creating directory: ${rootPath}`);
 			await mkdir(rootPath, { recursive: true });
@@ -581,16 +604,15 @@ export class AppService {
 	async deleteTempDir(_event: IpcMainInvokeEvent, dirPath: string): Promise<void> {
 		try {
 			const tempDir = app.getPath("temp");
-			// Safety check: only delete if within temp directory
-			const normalizedPath = dirPath.replace(/\\/g, "/");
-			const normalizedTemp = tempDir.replace(/\\/g, "/");
 
-			if (!normalizedPath.startsWith(normalizedTemp)) {
+			// Empty/relative paths, prefix collisions (`/tmp-evil`) and the
+			// temp root itself must never reach rm(). resolveTempCleanupBase
+			// only returns a directory that is a strict descendant of temp.
+			const basePath = resolveTempCleanupBase(tempDir, dirPath);
+			if (!basePath) {
 				throw new Error("Security: Can only delete directories within temp folder");
 			}
 
-			// Delete the base directory (parent of skill folder)
-			const basePath = join(dirPath, "..");
 			await rm(basePath, { recursive: true, force: true });
 		} catch (error) {
 			logger.error("Failed to delete temp directory:", error);

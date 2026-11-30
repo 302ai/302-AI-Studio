@@ -34,9 +34,18 @@ import { threadStateService } from "../thread-state-service";
 import { LRUTabManager, type TabUsageMetrics } from "./lru-tab-manager";
 import { MemoryManager } from "./memory-manager";
 import { createElectronSnapshotProvider } from "./memory-snapshot";
+import { TabLifecycleOrchestrator, type TabLifecyclePorts } from "./tab-lifecycle-orchestrator";
 import { ViewLoadTracker } from "./view-load-tracker";
 
 const logger = createLogger("services");
+
+/** Thrown when a view is created for a tab that was destroyed meanwhile. */
+class StaleTabViewError extends Error {
+	constructor(tabId: string) {
+		super(`Tab ${tabId} was destroyed while its view was being created`);
+		this.name = "StaleTabViewError";
+	}
+}
 
 type TabConfig = {
 	title: string;
@@ -82,8 +91,10 @@ export class TabService {
 	private tempFileRegistry: Map<string, string[]>; // tabId -> tempFilePaths[]
 	private tabAccessHistory: Map<string, TabAccessInfo>;
 	private tabWindowMap: Map<string, number>; // tabId -> windowId
-	private pendingDestroyTabs: Set<string>;
-	private pendingDestroyTimers: Map<string, NodeJS.Timeout>;
+	private lifecycle: TabLifecycleOrchestrator;
+	private sleepInFlight: Set<string>;
+	private wakeInFlight: Map<string, Promise<WebContentsView | undefined>>;
+	private discardedViews: WeakSet<WebContentsView>;
 	private memoryManager: MemoryManager;
 	private memoryManagerStarted: boolean;
 	private initialLoadTracker: ViewLoadTracker;
@@ -97,8 +108,10 @@ export class TabService {
 		this.tempFileRegistry = new Map();
 		this.tabAccessHistory = new Map();
 		this.tabWindowMap = new Map();
-		this.pendingDestroyTabs = new Set();
-		this.pendingDestroyTimers = new Map();
+		this.sleepInFlight = new Set();
+		this.wakeInFlight = new Map();
+		this.discardedViews = new WeakSet();
+		this.lifecycle = new TabLifecycleOrchestrator(this.createLifecyclePorts());
 		this.memoryManager = new MemoryManager({ getSnapshot: createElectronSnapshotProvider() });
 		this.memoryManagerStarted = false;
 		this.initialLoadTracker = new ViewLoadTracker();
@@ -127,6 +140,177 @@ export class TabService {
 				});
 			}
 		});
+	}
+
+	/**
+	 * Electron implementation of the pure lifecycle orchestrator ports.
+	 * Keeping every BrowserWindow / WebContentsView touch-point here lets the
+	 * state machine and orchestration run in Vitest without a GUI.
+	 */
+	private createLifecyclePorts(): TabLifecyclePorts {
+		return {
+			getTabWindowId: (tabId) => this.tabWindowMap.get(tabId),
+			isThreadBusy: (tabId) => {
+				const tab = this.tabMap.get(tabId);
+				return tab?.threadId ? threadStateService.isThreadBusy(tab.threadId) : false;
+			},
+			isViewAlive: (tabId) => {
+				const view = this.tabViewMap.get(tabId);
+				return !!view && !view.webContents.isDestroyed();
+			},
+			detachView: (tabId) => {
+				const view = this.tabViewMap.get(tabId);
+				const windowId = this.tabWindowMap.get(tabId);
+				if (!view || isUndefined(windowId)) return;
+				const window = BrowserWindow.fromId(windowId);
+				if (window && !window.isDestroyed()) {
+					window.contentView.removeChildView(view);
+				}
+			},
+			closeView: (tabId, waitForBeforeUnload) => {
+				const view = this.tabViewMap.get(tabId);
+				if (view && !view.webContents.isDestroyed()) {
+					view.webContents.close({ waitForBeforeUnload });
+				}
+			},
+			cleanupWithoutView: async (tabId, windowId) => {
+				const tab = this.tabMap.get(tabId);
+				if (tab) {
+					await this.performTabBusinessCleanup(tab);
+				}
+				this.cleanupTabTempFiles(tabId);
+				this.removeTabMappings(tabId, windowId);
+			},
+			cleanupAfterDestroy: async (tabId, windowId) => {
+				const tab = this.tabMap.get(tabId);
+				if (tab) {
+					await this.performTabBusinessCleanup(tab);
+				}
+				this.removeTabMappings(tabId, windowId);
+				this.cleanupTabTempFiles(tabId);
+			},
+			onSleepingViewDestroyed: (tabId) => {
+				this.tabViewMap.delete(tabId);
+				this.cleanupTabTempFiles(tabId);
+			},
+			migrateView: async (tabId, toWindowId) => {
+				const view = this.tabViewMap.get(tabId);
+				if (!view || view.webContents.isDestroyed()) return;
+
+				const fromWindowId = this.tabWindowMap.get(tabId);
+				if (!isUndefined(fromWindowId) && fromWindowId !== toWindowId) {
+					const fromWindow = BrowserWindow.fromId(fromWindowId);
+					if (fromWindow && !fromWindow.isDestroyed()) {
+						fromWindow.contentView.removeChildView(view);
+					}
+					this.removeViewFromWindowList(fromWindowId, tabId, view);
+				}
+				this.tabWindowMap.set(tabId, toWindowId);
+
+				const targetWindow = BrowserWindow.fromId(toWindowId);
+				if (isNull(targetWindow) || targetWindow.isDestroyed()) return;
+
+				if (fromWindowId !== toWindowId) {
+					view.webContents
+						.executeJavaScript(
+							`
+					window.windowId = "${toWindowId}";
+					if (window.dispatchEvent) {
+						window.dispatchEvent(new CustomEvent('windowIdChanged', {
+							detail: { newWindowId: "${toWindowId}" }
+						}));
+					}
+				`,
+						)
+						.catch((err) =>
+							logger.error("Failed to update windowId during migration:", err),
+						);
+					shortcutService.getEngine().attachToView(view, toWindowId, tabId);
+				}
+
+				this.attachViewToWindow(targetWindow, view);
+				const views = this.windowTabView.get(toWindowId) || [];
+				if (!views.includes(view)) {
+					views.push(view);
+					this.windowTabView.set(toWindowId, views);
+				}
+			},
+			persistResurrectedTab: async (tabId, _threadId, toWindowId) => {
+				const tab = this.tabMap.get(tabId);
+				if (!tab) return;
+
+				const tabState = await tabStorage.getItemInternal("tab-bar-state");
+				if (isNull(tabState)) return;
+
+				// Remove stale copies from every window before re-adding the tab.
+				for (const windowId of Object.keys(tabState)) {
+					const tabs = tabState[windowId]?.tabs;
+					if (!Array.isArray(tabs)) {
+						tabState[windowId] = { tabs: [] };
+						continue;
+					}
+					tabState[windowId] = { tabs: tabs.filter((t) => t.id !== tabId) };
+				}
+
+				const windowIdStr = toWindowId.toString();
+				const currentTabs = tabState[windowIdStr]?.tabs ?? [];
+				const restoredTab = { ...tab, active: true };
+				tabState[windowIdStr] = {
+					tabs: [...currentTabs.map((t) => ({ ...t, active: false })), restoredTab],
+				};
+				await tabStorage.setItemInternal("tab-bar-state", tabState);
+			},
+			focusTab: async (tabId, windowId) => {
+				const window = BrowserWindow.fromId(windowId);
+				if (window && !window.isDestroyed()) {
+					await this.switchActiveTab(window, tabId);
+				}
+			},
+		};
+	}
+
+	/** Remove a tab's view from a window's bookkeeping (and active mapping). */
+	private removeViewFromWindowList(windowId: number, tabId: string, view: WebContentsView): void {
+		const views = this.windowTabView.get(windowId);
+		if (!isUndefined(views)) {
+			this.windowTabView.set(
+				windowId,
+				views.filter((candidate) => candidate !== view),
+			);
+		}
+		if (this.windowActiveTabId.get(windowId) === tabId) {
+			this.windowActiveTabId.delete(windowId);
+		}
+	}
+
+	/** Remove all in-memory mappings for a tab. Idempotent. */
+	private removeTabMappings(tabId: string, windowId: number): void {
+		const view = this.tabViewMap.get(tabId);
+		this.tabViewMap.delete(tabId);
+		this.tabMap.delete(tabId);
+		this.tabWindowMap.delete(tabId);
+		this.sleepInFlight.delete(tabId);
+		this.wakeInFlight.delete(tabId);
+
+		if (view) {
+			for (const [candidateWindowId, views] of this.windowTabView.entries()) {
+				if (views.includes(view)) {
+					this.windowTabView.set(
+						candidateWindowId,
+						views.filter((candidate) => candidate !== view),
+					);
+				}
+			}
+		}
+
+		if (this.windowActiveTabId.get(windowId) === tabId) {
+			this.windowActiveTabId.delete(windowId);
+		}
+		for (const [candidateWindowId, activeTabId] of this.windowActiveTabId.entries()) {
+			if (activeTabId === tabId) {
+				this.windowActiveTabId.delete(candidateWindowId);
+			}
+		}
 	}
 
 	async handleUpdateTabType(
@@ -221,52 +405,10 @@ export class TabService {
 	}
 
 	private checkPendingDestruction(threadId: string) {
-		// Find if any pending destroy tab belongs to this thread
-		for (const tabId of this.pendingDestroyTabs) {
-			const tab = this.tabMap.get(tabId);
-			if (tab && tab.threadId === threadId) {
-				logger.info(
-					`[TabService] Thread ${threadId} is no longer busy, executing pending destruction for tab ${tabId}`,
-				);
-
-				// Cancel any existing timer for this tab to prevent duplicates
-				const existingTimer = this.pendingDestroyTimers.get(tabId);
-				if (existingTimer) {
-					clearTimeout(existingTimer);
-				}
-
-				// Use a small delay to ensure frontend persistence is complete
-				const timer = setTimeout(() => {
-					this.pendingDestroyTimers.delete(tabId);
-					this.forceDestroyTab(tabId);
-				}, 5000);
-				this.pendingDestroyTimers.set(tabId, timer);
-			}
-		}
-	}
-
-	private forceDestroyTab(tabId: string) {
-		// Guard: if tab was resurrected, it's no longer in pendingDestroyTabs — skip destruction
-		if (!this.pendingDestroyTabs.has(tabId)) {
-			logger.info(
-				`[TabService] Tab ${tabId} is no longer pending destruction (resurrected?), skipping`,
-			);
-			return;
-		}
-
-		this.pendingDestroyTabs.delete(tabId);
-		this.pendingDestroyTimers.delete(tabId);
-		const view = this.tabViewMap.get(tabId);
-		if (view && !view.webContents.isDestroyed()) {
-			logger.info(`[TabService] Force destroying tab ${tabId}`);
-			view.webContents.close({ waitForBeforeUnload: false });
-		} else {
-			// Cleanup maps if view is already gone
-			logger.debug(`[TabService] Cleaning up metadata for already destroyed tab ${tabId}`);
-			this.tabViewMap.delete(tabId);
-			this.tabMap.delete(tabId);
-			this.tabWindowMap.delete(tabId);
-		}
+		// Re-arm every pending tab for this thread; the orchestrator is
+		// generation-guarded, so a resurrected tab cannot be destroyed by a
+		// stale timer.
+		this.lifecycle.notifyThreadIdle(threadId);
 	}
 
 	/**
@@ -274,103 +416,18 @@ export class TabService {
 	 * If found, it re-attaches the view to the target window and restores its state.
 	 */
 	private async resurrectTab(targetWindow: BrowserWindow, threadId: string): Promise<Tab | null> {
-		let pendingTabId: string | undefined;
-
-		// 1. Search in pending list
-		for (const tabId of this.pendingDestroyTabs) {
-			const tab = this.tabMap.get(tabId);
-			if (tab && tab.threadId === threadId) {
-				pendingTabId = tabId;
-				break;
-			}
-		}
-
-		if (!pendingTabId) return null;
-
-		const tab = this.tabMap.get(pendingTabId);
-		const view = this.tabViewMap.get(pendingTabId);
-
-		if (!tab || !view || view.webContents.isDestroyed()) {
-			this.pendingDestroyTabs.delete(pendingTabId); // Cleanup invalid entry
-			return null;
-		}
-
-		logger.info(
-			`[TabService] Resurrecting pending tab ${pendingTabId} for thread ${threadId} into window ${targetWindow.id}`,
-		);
-
-		// 2. Remove from pending list (Rescue it)
-		this.pendingDestroyTabs.delete(pendingTabId);
-
-		// 3. Cancel any pending destruction timer
-		const pendingTimer = this.pendingDestroyTimers.get(pendingTabId);
-		if (pendingTimer) {
-			clearTimeout(pendingTimer);
-			this.pendingDestroyTimers.delete(pendingTabId);
-			logger.info(
-				`[TabService] Cancelled pending destruction timer for resurrected tab ${pendingTabId}`,
-			);
-		}
-
-		// 4. Update Window Mapping
-		const oldWindowId = this.tabWindowMap.get(pendingTabId);
-		this.tabWindowMap.set(pendingTabId, targetWindow.id);
-
-		// 5. Handle Cross-Window migration if necessary
-		if (oldWindowId !== targetWindow.id) {
-			// Update renderer's window context
-			view.webContents
-				.executeJavaScript(
-					`
-				window.windowId = "${targetWindow.id}";
-				if (window.dispatchEvent) {
-					window.dispatchEvent(new CustomEvent('windowIdChanged', {
-						detail: { newWindowId: "${targetWindow.id}" }
-					}));
-				}
-			`,
-				)
-				.catch((err) =>
-					logger.error("Failed to update windowId during resurrection:", err),
-				);
-
-			// Rebind shortcuts
-			shortcutService.getEngine().attachToView(view, targetWindow.id, pendingTabId);
-		}
-
-		// 6. Re-attach View
-		this.attachViewToWindow(targetWindow, view);
-
-		// 7. Add to Window Views list
-		const views = this.windowTabView.get(targetWindow.id) || [];
-		if (!views.includes(view)) {
-			views.push(view);
-			this.windowTabView.set(targetWindow.id, views);
-		}
-
-		// 8. Update Storage (Add it back to UI)
-		// We do this BEFORE switchActiveTab to ensure state consistency
-		const windowIdStr = targetWindow.id.toString();
-		const tabState = await tabStorage.getItemInternal("tab-bar-state");
-		if (!isNull(tabState)) {
-			const currentTabs = tabState[windowIdStr]?.tabs || [];
-			// Mark as active
-			const restoredTab = { ...tab, active: true };
-			const updatedTabs = [...currentTabs.map((t) => ({ ...t, active: false })), restoredTab];
-			tabState[windowIdStr] = { tabs: updatedTabs };
-			await tabStorage.setItemInternal("tab-bar-state", tabState);
-		}
-
-		// 9. Finally switch focus
-		await this.switchActiveTab(targetWindow, pendingTabId);
-
-		return tab;
+		const record = await this.lifecycle.resurrect(threadId, targetWindow.id);
+		if (!record) return null;
+		return this.tabMap.get(record.tabId) ?? null;
 	}
 
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	private async getSnapshotFromRenderer(view: WebContentsView, tabId: string): Promise<any> {
 		return new Promise((resolve) => {
+			let settled = false;
 			const cleanup = () => {
+				if (settled) return;
+				settled = true;
 				ipcMain.removeListener("tab:snapshot-data", listener);
 				clearTimeout(timeout);
 			};
@@ -385,80 +442,187 @@ export class TabService {
 
 			ipcMain.on("tab:snapshot-data", listener);
 
-			// Request snapshot
-			view.webContents.send("tab:request-snapshot");
-
 			// Timeout after 500ms (we don't want to block sleep too long)
 			const timeout = setTimeout(() => {
 				logger.warn(`[TabService] Snapshot timeout for tab ${tabId}`);
 				cleanup();
 				resolve(null);
 			}, 500);
+
+			try {
+				view.webContents.send("tab:request-snapshot");
+			} catch (error) {
+				logger.warn(`[TabService] Failed to request snapshot for tab ${tabId}:`, error);
+				cleanup();
+				resolve(null);
+			}
 		});
 	}
 
+	private isTabActiveInAnyWindow(tabId: string): boolean {
+		for (const activeTabId of this.windowActiveTabId.values()) {
+			if (activeTabId === tabId) return true;
+		}
+		return false;
+	}
+
 	private async sleepTab(tabId: string) {
-		logger.info(`[TabService] Sleeping tab ${tabId}`);
-		const view = this.tabViewMap.get(tabId);
-		const tab = this.tabMap.get(tabId);
+		if (this.sleepInFlight.has(tabId)) {
+			logger.debug(`[TabService] Sleep already in progress for tab ${tabId}, skipping`);
+			return;
+		}
 
-		if (!view || !tab) return;
-		if (view.webContents.isDestroyed()) return;
-
-		// 1. Snapshot UI state
+		this.sleepInFlight.add(tabId);
 		try {
-			// Request snapshot from renderer via IPC
-			const uiState = await this.getSnapshotFromRenderer(view, tabId);
+			const view = this.tabViewMap.get(tabId);
+			const tab = this.tabMap.get(tabId);
 
-			if (uiState) {
-				tab.uiState = uiState;
-				logger.info(`[TabService] Captured UI state for tab ${tabId}`, uiState);
+			if (!view || !tab || tab.isSleeping) return;
+			if (view.webContents.isDestroyed()) return;
+			if (this.isTabActiveInAnyWindow(tabId) || this.lifecycle.isPendingDestroy(tabId)) {
+				return;
+			}
+
+			logger.info(`[TabService] Sleeping tab ${tabId}`);
+
+			// 1. Snapshot UI state. This awaits the renderer, so every
+			// precondition must be re-validated afterwards.
+			try {
+				const uiState = await this.getSnapshotFromRenderer(view, tabId);
+				if (uiState) {
+					tab.uiState = uiState;
+					logger.info(`[TabService] Captured UI state for tab ${tabId}`, uiState);
+				}
+			} catch (error) {
+				logger.error(`[TabService] Failed to snapshot tab ${tabId}:`, error);
+			}
+
+			// 2. The tab may have been activated, closed, destroyed or woken
+			// while the snapshot was in flight. Never destroy a live view.
+			const currentView = this.tabViewMap.get(tabId);
+			const currentTab = this.tabMap.get(tabId);
+			if (
+				currentView !== view ||
+				!currentTab ||
+				view.webContents.isDestroyed() ||
+				this.isTabActiveInAnyWindow(tabId) ||
+				this.lifecycle.isPendingDestroy(tabId) ||
+				this.lifecycle.getState(tabId) === "destroyed"
+			) {
+				logger.info(`[TabService] Tab ${tabId} changed while sleeping, aborting`);
+				return;
+			}
+
+			if (!this.lifecycle.getState(tabId)) {
+				// Defensive: tabs created before the lifecycle registry was
+				// populated still need to be tracked before sleeping.
+				this.lifecycle.register(tabId, {
+					windowId: this.tabWindowMap.get(tabId) ?? -1,
+					threadId: tab.threadId,
+				});
+			}
+			if (!this.lifecycle.markSleeping(tabId)) {
+				logger.info(`[TabService] Tab ${tabId} is not eligible for sleep, aborting`);
+				return;
 			}
 
 			tab.isSleeping = true;
 			this.tabMap.set(tabId, tab);
 
-			// Update storage so state persists across restarts (optional but good)
-			// We need to find which window this tab belongs to to update storage
-			// This is expensive, so maybe skip for now or do it efficiently
-		} catch (error) {
-			logger.error(`[TabService] Failed to snapshot tab ${tabId}:`, error);
-		}
+			// 3. Remove view from window
+			const window = this.findWindowForTab(tabId);
+			if (window) {
+				window.contentView.removeChildView(view);
+				this.removeViewFromWindowList(window.id, tabId, view);
+			}
 
-		// 2. Remove view from window
-		const window = this.findWindowForTab(tabId);
-		if (window) {
-			window.contentView.removeChildView(view);
-			// Remove from windowTabView list
-			const views = this.windowTabView.get(window.id) || [];
-			const updatedViews = views.filter((v) => v !== view);
-			this.windowTabView.set(window.id, updatedViews);
+			// 4. Destroy WebContents. The `destroyed` handler keeps the tab
+			// metadata because the lifecycle state is `sleeping`.
+			view.webContents.close({ waitForBeforeUnload: true });
+			this.tabViewMap.delete(tabId);
+		} finally {
+			this.sleepInFlight.delete(tabId);
 		}
-
-		// 3. Destroy WebContents
-		view.webContents.close({ waitForBeforeUnload: true });
-		this.tabViewMap.delete(tabId);
-		// Note: We keep tab in tabMap
 	}
 
 	private async wakeTab(
 		window: BrowserWindow,
 		tabId: string,
 	): Promise<WebContentsView | undefined> {
+		const inFlight = this.wakeInFlight.get(tabId);
+		if (inFlight) return inFlight;
+
+		const wakePromise = this.performWakeTab(window, tabId);
+		this.wakeInFlight.set(tabId, wakePromise);
+		try {
+			return await wakePromise;
+		} finally {
+			if (this.wakeInFlight.get(tabId) === wakePromise) {
+				this.wakeInFlight.delete(tabId);
+			}
+		}
+	}
+
+	private async performWakeTab(
+		window: BrowserWindow,
+		tabId: string,
+	): Promise<WebContentsView | undefined> {
 		const tab = this.tabMap.get(tabId);
-		if (!tab) return undefined;
+		if (!tab || !tab.isSleeping) return undefined;
+		if (window.isDestroyed()) return undefined;
 
 		logger.debug(`[TabService] Waking tab ${tabId}`);
+
+		let view: WebContentsView;
+		try {
+			view = await this.newWebContentsView(window.id, tab, { reviveDestroyed: false });
+		} catch (error) {
+			if (error instanceof StaleTabViewError) {
+				logger.info(`[TabService] Tab ${tabId} was destroyed while waking, aborting`);
+				return undefined;
+			}
+			throw error;
+		}
+
+		// The tab may have been closed while the view was being created.
+		const state = this.lifecycle.getState(tabId);
+		if (!this.tabMap.has(tabId) || state === "destroyed" || state === "pending-destroy") {
+			this.discardView(tabId, view);
+			return undefined;
+		}
+
 		tab.isSleeping = false;
-		// Recreate view
-		const view = await this.newWebContentsView(window.id, tab);
+		this.lifecycle.markAwake(tabId, window.id);
 
 		// Add to window views list
 		const views = this.windowTabView.get(window.id) || [];
-		views.push(view);
-		this.windowTabView.set(window.id, views);
+		if (!views.includes(view)) {
+			views.push(view);
+			this.windowTabView.set(window.id, views);
+		}
 
 		return view;
+	}
+
+	/** Close a view whose tab was destroyed while creation was in flight. */
+	private discardView(tabId: string, view: WebContentsView): void {
+		this.discardedViews.add(view);
+		this.tabViewMap.delete(tabId);
+		for (const [windowId, views] of this.windowTabView.entries()) {
+			if (views.includes(view)) {
+				this.windowTabView.set(
+					windowId,
+					views.filter((candidate) => candidate !== view),
+				);
+			}
+		}
+		try {
+			if (!view.webContents.isDestroyed()) {
+				view.webContents.close({ waitForBeforeUnload: false });
+			}
+		} catch (error) {
+			logger.warn(`[TabService] Failed to discard stale view for tab ${tabId}:`, error);
+		}
 	}
 
 	private scheduleWindowResize(window: BrowserWindow) {
@@ -470,8 +634,24 @@ export class TabService {
 	}
 
 	// ******************************* Private Methods ******************************* //
-	private async newWebContentsView(windowId: number, tab: Tab): Promise<WebContentsView> {
+	private async newWebContentsView(
+		windowId: number,
+		tab: Tab,
+		options: { reviveDestroyed?: boolean } = {},
+	): Promise<WebContentsView> {
+		if (
+			!this.lifecycle.register(tab.id, {
+				windowId,
+				threadId: tab.threadId,
+				isSleeping: tab.isSleeping,
+				reviveDestroyed: options.reviveDestroyed ?? true,
+			})
+		) {
+			throw new StaleTabViewError(tab.id);
+		}
+
 		let view: WebContentsView;
+		const tempFiles: string[] = [];
 
 		if (
 			tab.type === "aiApplications" ||
@@ -484,6 +664,10 @@ export class TabService {
 				type: "aiApplication",
 			});
 		} else {
+			// A view can be recreated after sleep; drop the previous temp files
+			// before writing a fresh set for this incarnation.
+			this.cleanupTabTempFiles(tab.id);
+
 			const [thread, messages, codeAgentConfig, claudeCodeAgentState, openclawConfig] =
 				await Promise.all([
 					storageService.getItemInternal("app-thread:" + tab.threadId),
@@ -497,30 +681,44 @@ export class TabService {
 					),
 				]);
 
-			const threadFilePath = TempStorage.writeData(thread, "thread");
-			const messagesFilePath = TempStorage.writeData(messages, "messages");
-			const codeAgentConfigFilePath = TempStorage.writeData(
-				codeAgentConfig,
-				"code-agent-config",
-			);
-			const claudeCodeAgentStateFilePath = TempStorage.writeData(
-				claudeCodeAgentState,
-				"claude-code-agent-state",
-			);
+			try {
+				const threadFilePath = TempStorage.writeData(thread, "thread");
+				tempFiles.push(threadFilePath);
+				const messagesFilePath = TempStorage.writeData(messages, "messages");
+				tempFiles.push(messagesFilePath);
+				const codeAgentConfigFilePath = TempStorage.writeData(
+					codeAgentConfig,
+					"code-agent-config",
+				);
+				tempFiles.push(codeAgentConfigFilePath);
+				const claudeCodeAgentStateFilePath = TempStorage.writeData(
+					claudeCodeAgentState,
+					"claude-code-agent-state",
+				);
+				tempFiles.push(claudeCodeAgentStateFilePath);
+				const openclawConfigFilePath = TempStorage.writeData(
+					openclawConfig,
+					"openclaw-config",
+				);
+				tempFiles.push(openclawConfigFilePath);
 
-			const openclawConfigFilePath = TempStorage.writeData(openclawConfig, "openclaw-config");
+				// Create view using factory
+				view = WebContentsFactory.createTabView({
+					windowId,
+					type: "tab",
+					tab,
+					threadFilePath,
+					messagesFilePath,
+					codeAgentConfigFilePath,
+					claudeCodeAgentStateFilePath,
+					openclawConfigFilePath,
+				});
+			} catch (error) {
+				tempFiles.forEach((filePath) => TempStorage.cleanupFile(filePath));
+				throw error;
+			}
 
-			// Create view using factory
-			view = WebContentsFactory.createTabView({
-				windowId,
-				type: "tab",
-				tab,
-				threadFilePath,
-				messagesFilePath,
-				codeAgentConfigFilePath,
-				claudeCodeAgentStateFilePath,
-				openclawConfigFilePath,
-			});
+			this.tempFileRegistry.set(tab.id, tempFiles);
 		}
 
 		// Add devTools shortcuts
@@ -552,10 +750,14 @@ export class TabService {
 		// Add lifecycle handlers
 		const capturedTabId = tab.id;
 		const capturedWindowId = windowId;
-		// Capture tab data for business cleanup in onDestroyed
-		const capturedTab = tab;
 		withLifecycleHandlers(view, {
 			onDestroyed: async () => {
+				// A view discarded while its tab was being closed must not run
+				// business cleanup again.
+				if (this.discardedViews.has(view)) {
+					return;
+				}
+
 				// Prevent old view from deleting data when a new view was created by wakeTab
 				const activeView = this.tabViewMap.get(capturedTabId);
 				if (activeView && activeView !== view) {
@@ -565,36 +767,29 @@ export class TabService {
 					return;
 				}
 
+				logger.info(`Tab ${capturedTabId} webContents destroyed, cleaning up`);
+
+				if (this.lifecycle.getState(capturedTabId) !== undefined) {
+					await this.lifecycle.handleViewDestroyed(capturedTabId);
+					return;
+				}
+
+				// Defensive fallback for views created before lifecycle
+				// registration (or during teardown).
 				const currentTab = this.tabMap.get(capturedTabId);
 				if (currentTab?.isSleeping) {
 					logger.info(
 						`Tab ${capturedTabId} is sleeping, preserving metadata but cleaning view maps`,
 					);
 					this.tabViewMap.delete(capturedTabId);
+					this.cleanupTabTempFiles(capturedTabId);
 					return;
 				}
 
-				logger.info(`Tab ${capturedTabId} webContents destroyed, cleaning up all mappings`);
-
-				// === Business cleanup: handle private chat and empty thread data ===
-				await this.performTabBusinessCleanup(capturedTab);
-
-				// === Technical cleanup: remove mappings ===
-				this.tabViewMap.delete(capturedTabId);
-				this.tabMap.delete(capturedTabId);
-				this.tabWindowMap.delete(capturedTabId);
-
-				const windowViews = this.windowTabView.get(capturedWindowId);
-				if (!isUndefined(windowViews)) {
-					const updatedViews = windowViews.filter((v) => v !== view);
-					this.windowTabView.set(capturedWindowId, updatedViews);
+				if (currentTab) {
+					await this.performTabBusinessCleanup(currentTab);
 				}
-
-				const activeTabId = this.windowActiveTabId.get(capturedWindowId);
-				if (activeTabId === capturedTabId) {
-					this.windowActiveTabId.delete(capturedWindowId);
-				}
-
+				this.removeTabMappings(capturedTabId, capturedWindowId);
 				this.cleanupTabTempFiles(capturedTabId);
 
 				logger.info(`Tab ${capturedTabId} cleanup completed`);
@@ -611,11 +806,13 @@ export class TabService {
 	 * Perform business cleanup for a tab (e.g. deleting private chat data or empty threads)
 	 */
 	private async performTabBusinessCleanup(tab: Tab) {
-		if (tab.threadId) {
+		if (!tab.threadId) return;
+
+		try {
 			// Parallel query for thread and messages
 			const [thread, messages] = await Promise.all([
 				storageService.getItemInternal(
-					`app-thread:${tab.threadId}`,
+					"app-thread:" + tab.threadId,
 				) as Promise<ThreadParmas | null>,
 				storageService.getItemInternal(`app-chat-messages:${tab.threadId}`) as Promise<
 					ChatMessage[] | null
@@ -627,6 +824,8 @@ export class TabService {
 				// Use unified cleanup method from ThreadStorage
 				await threadStorage.cleanupThreadData(tab.threadId);
 			}
+		} catch (error) {
+			logger.error(`[TabService] Business cleanup failed for tab ${tab.id}:`, error);
 		}
 	}
 
@@ -671,20 +870,24 @@ export class TabService {
 			}
 		}
 
-		if (!isUndefined(newView) && newView !== null) {
+		if (!isUndefined(newView) && newView !== null && !newView.webContents.isDestroyed()) {
 			newView.setVisible(true);
 			newView.webContents.focus();
+			this.windowActiveTabId.set(window.id, newActiveTabId);
+			this.lifecycle.activate(newActiveTabId, window.id);
+
+			// Update access history
+			const accessInfo = this.tabAccessHistory.get(newActiveTabId) || {
+				lastAccessTime: 0,
+				isBusy: false,
+			};
+			accessInfo.lastAccessTime = Date.now();
+			this.tabAccessHistory.set(newActiveTabId, accessInfo);
+		} else {
+			logger.warn(
+				`[TabService] Cannot activate tab ${newActiveTabId} in window ${window.id}: no live view`,
+			);
 		}
-
-		this.windowActiveTabId.set(window.id, newActiveTabId);
-
-		// Update access history
-		const accessInfo = this.tabAccessHistory.get(newActiveTabId) || {
-			lastAccessTime: 0,
-			isBusy: false,
-		};
-		accessInfo.lastAccessTime = Date.now();
-		this.tabAccessHistory.set(newActiveTabId, accessInfo);
 	}
 
 	private cleanupTabTempFiles(tabId: string) {
@@ -743,19 +946,50 @@ export class TabService {
 	}
 
 	async removeWindowTabs(windowId: number) {
-		const windowTabs = await tabStorage.getTabsByWindowId(windowId.toString());
-		if (isNull(windowTabs)) return;
 		const window = BrowserWindow.fromId(windowId);
 		if (isNull(window)) return;
 
-		// Remove all tabs - business cleanup (private chat data) handled automatically in onDestroyed or explicitly if sleeping
-		for (const tab of windowTabs) {
-			await this.removeTab(window, tab.id);
+		let windowTabs: Tab[] | null = null;
+		try {
+			windowTabs = await tabStorage.getTabsByWindowId(windowId.toString());
+		} catch (error) {
+			logger.error(
+				`[TabService] Failed to read persisted tabs for window ${windowId}:`,
+				error,
+			);
+		}
+
+		// Always clean up the in-memory tabs, even if storage lookup failed.
+		const fallbackTabs: Tab[] = [];
+		if (isNull(windowTabs)) {
+			for (const tabId of this.listTabIdsForWindow(windowId)) {
+				const tab = this.tabMap.get(tabId);
+				if (tab) fallbackTabs.push(tab);
+			}
+		}
+		const tabsToRemove = windowTabs ?? fallbackTabs;
+
+		for (const tab of tabsToRemove) {
+			try {
+				await this.removeTab(window, tab.id);
+			} catch (error) {
+				logger.error(`[TabService] Failed to remove tab ${tab.id}:`, error);
+				this.lifecycle.beginDestroy(tab.id);
+				this.removeTabMappings(tab.id, windowId);
+				this.cleanupTabTempFiles(tab.id);
+			}
 		}
 
 		const shellView = this.windowShellView.get(windowId);
 		if (!isUndefined(shellView)) {
-			shellView.webContents.close();
+			try {
+				shellView.webContents.close();
+			} catch (error) {
+				logger.warn(
+					`[TabService] Failed to close shell view for window ${windowId}:`,
+					error,
+				);
+			}
 			this.windowShellView.delete(windowId);
 		}
 
@@ -764,42 +998,58 @@ export class TabService {
 	}
 
 	async cleanupPrivateChatData(windowId: number) {
-		const windowTabs = await tabStorage.getTabsByWindowId(windowId.toString());
+		let windowTabs: Tab[] | null = null;
+		try {
+			windowTabs = await tabStorage.getTabsByWindowId(windowId.toString());
+		} catch (error) {
+			logger.error(`[Privacy] Failed to read tabs for window ${windowId}:`, error);
+			return;
+		}
 		if (isNull(windowTabs)) return;
 
 		logger.debug(`[Privacy] Cleaning up private chat data for window ${windowId}`);
 
 		const tabsToKeep: Tab[] = [];
+		const privateTabIds: string[] = [];
 		let removedActiveTabIndex = -1;
 
-		// Check each tab and delete private chat data
+		// Check each tab and delete private chat data. Failures are isolated per
+		// tab so one corrupt thread cannot abort the whole privacy cleanup.
 		for (let i = 0; i < windowTabs.length; i++) {
 			const tab = windowTabs[i];
 			let isPrivateChat = false;
 
-			if (isChatTab(tab.type) && tab.threadId) {
-				const thread = (await storageService.getItemInternal(
-					"app-thread:" + tab.threadId,
-				)) as ThreadParmas | null;
+			if (tab && isChatTab(tab.type) && tab.threadId) {
+				try {
+					const thread = (await storageService.getItemInternal(
+						"app-thread:" + tab.threadId,
+					)) as ThreadParmas | null;
 
-				// If this is a private chat, delete all related data
-				if (thread?.isPrivateChatActive) {
-					logger.info(
-						`[Privacy] Deleting private chat data for tab ${tab.id}, thread ${tab.threadId}`,
-					);
-					// Use complete delete method to ensure metadata is also removed
-					await threadStorage.deleteThread(tab.threadId);
-					isPrivateChat = true;
+					// If this is a private chat, delete all related data
+					if (thread?.isPrivateChatActive) {
+						logger.info(
+							`[Privacy] Deleting private chat data for tab ${tab.id}, thread ${tab.threadId}`,
+						);
+						// Use complete delete method to ensure metadata is also removed
+						await threadStorage.deleteThread(tab.threadId);
+						isPrivateChat = true;
+						privateTabIds.push(tab.id);
 
-					// Track if we removed the active tab
-					if (tab.active) {
-						removedActiveTabIndex = i;
+						// Track if we removed the active tab
+						if (tab.active) {
+							removedActiveTabIndex = i;
+						}
 					}
+				} catch (error) {
+					logger.error(
+						`[Privacy] Failed to delete private thread ${tab.threadId}:`,
+						error,
+					);
 				}
 			}
 
-			// Keep non-private tabs
-			if (!isPrivateChat) {
+			// Keep non-private tabs (and tabs whose cleanup failed)
+			if (!isPrivateChat && tab) {
 				tabsToKeep.push(tab);
 			}
 		}
@@ -851,7 +1101,31 @@ export class TabService {
 				logger.info(`[Privacy] No tabs left, will create default tab on next launch`);
 			}
 
-			await tabStorage.updateWindowTabs(windowId.toString(), tabsToKeep);
+			try {
+				await tabStorage.updateWindowTabs(windowId.toString(), tabsToKeep);
+			} catch (error) {
+				logger.error(
+					`[Privacy] Failed to persist remaining tabs for window ${windowId}:`,
+					error,
+				);
+			}
+		}
+
+		// Release in-memory resources for private tabs. Their business data is
+		// already deleted, so only technical cleanup is required here.
+		for (const tabId of privateTabIds) {
+			try {
+				this.lifecycle.beginDestroy(tabId);
+				this.lifecycle.completeDestroy(tabId);
+				const view = this.tabViewMap.get(tabId);
+				this.removeTabMappings(tabId, windowId);
+				this.cleanupTabTempFiles(tabId);
+				if (view && !view.webContents.isDestroyed()) {
+					view.webContents.close({ waitForBeforeUnload: false });
+				}
+			} catch (error) {
+				logger.error(`[Privacy] Failed to release resources for tab ${tabId}:`, error);
+			}
 		}
 	}
 
@@ -875,37 +1149,33 @@ export class TabService {
 	async removeTab(window: BrowserWindow, tabId: string) {
 		logger.info("Removing Tab --->", tabId);
 
-		// Check if busy
-		const tab = this.tabMap.get(tabId);
-		const isThreadBusy = tab?.threadId ? threadStateService.isThreadBusy(tab.threadId) : false;
-
-		if (isThreadBusy) {
-			logger.info(`[TabService] Tab ${tabId} is busy, deferring destruction.`);
-			const view = this.tabViewMap.get(tabId);
-			if (view) {
-				window.contentView.removeChildView(view);
-				// view.setVisible(false); // Should be hidden by removeChildView
-			}
-			this.pendingDestroyTabs.add(tabId);
-			return;
+		let outcome = await this.lifecycle.closeTab(tabId);
+		if (outcome === "unknown") {
+			// Defensive fallback for tabs that predate lifecycle registration.
+			const tab = this.tabMap.get(tabId);
+			this.lifecycle.register(tabId, {
+				windowId: this.tabWindowMap.get(tabId) ?? window.id,
+				threadId: tab?.threadId,
+				isSleeping: tab?.isSleeping,
+			});
+			outcome = await this.lifecycle.closeTab(tabId);
 		}
 
+		if (outcome !== "unknown") return;
+
+		// Last-resort cleanup if the orchestrator could not take ownership.
+		const tab = this.tabMap.get(tabId);
 		const view = this.tabViewMap.get(tabId);
-		if (!isUndefined(view)) {
+		if (view && !view.webContents.isDestroyed()) {
 			window.contentView.removeChildView(view);
 			view.webContents.close({ waitForBeforeUnload: true });
-		} else {
-			if (tab) {
-				// Tab exists but has no view (e.g. is sleeping)
-				// We must perform business cleanup manually since no webContents destroyed event will fire
-				await this.performTabBusinessCleanup(tab);
-				this.cleanupTabTempFiles(tab.id);
-			}
-
-			this.tabViewMap.delete(tabId);
-			this.tabMap.delete(tabId);
-			this.tabWindowMap.delete(tabId);
+			return;
 		}
+		if (tab) {
+			await this.performTabBusinessCleanup(tab);
+		}
+		this.removeTabMappings(tabId, window.id);
+		this.cleanupTabTempFiles(tabId);
 	}
 
 	async addTabToWindow(window: BrowserWindow, tab: Tab): Promise<void> {
@@ -938,65 +1208,18 @@ export class TabService {
 	 * Transfer a tab from one window to another while preserving the WebContentsView
 	 */
 	async transferTabToWindow(
-		fromWindow: BrowserWindow,
+		_fromWindow: BrowserWindow,
 		toWindow: BrowserWindow,
 		tabId: string,
 		tab: Tab,
 	): Promise<void> {
-		logger.info(
-			`Transferring Tab ${tabId} from window ${fromWindow.id} to window ${toWindow.id}`,
-		);
+		logger.info(`Transferring Tab ${tabId} to window ${toWindow.id}`);
 
 		const view = this.tabViewMap.get(tabId);
 		if (isUndefined(view)) return;
 
-		// Remove view from source window
-		fromWindow.contentView.removeChildView(view);
-
-		// Remove from source window's view list
-		const fromWindowViews = this.windowTabView.get(fromWindow.id);
-		if (!isUndefined(fromWindowViews)) {
-			const updatedFromViews = fromWindowViews.filter((v) => v !== view);
-			this.windowTabView.set(fromWindow.id, updatedFromViews);
-		}
-
-		// Remove from source window's active tab if it was active
-		const activeTabId = this.windowActiveTabId.get(fromWindow.id);
-		if (activeTabId === tabId) {
-			this.windowActiveTabId.delete(fromWindow.id);
-		}
-
-		// Update window ID in WebContents to fix state management issues
-		view.webContents
-			.executeJavaScript(
-				`
-			window.windowId = "${toWindow.id}";
-			// Trigger TabBarState to refresh window ID
-			if (window.dispatchEvent) {
-				window.dispatchEvent(new CustomEvent('windowIdChanged', {
-					detail: { newWindowId: "${toWindow.id}" }
-				}));
-			}
-		`,
-			)
-			.catch((error) => {
-				logger.error(`Failed to update window ID for tab ${tabId}:`, error);
-			});
-
-		// Reattach shortcut engine with new windowId to fix shortcut context
-		shortcutService.getEngine().attachToView(view, toWindow.id, tabId);
-
-		// Add to target window
-		this.attachViewToWindow(toWindow, view);
-
-		// Update tab data
 		this.tabMap.set(tabId, tab);
-		this.tabWindowMap.set(tabId, toWindow.id);
-
-		// Add to target window's view list
-		const toWindowViews = this.windowTabView.get(toWindow.id) || [];
-		toWindowViews.push(view);
-		this.windowTabView.set(toWindow.id, toWindowViews);
+		await this.lifecycle.transfer(tabId, toWindow.id);
 
 		// Switch to this tab in target window
 		await this.switchActiveTab(toWindow, tabId);
@@ -1749,19 +1972,24 @@ export class TabService {
 
 	// ******************************* Shortcut Helper Methods ******************************* //
 	getWindowTabs(windowId: number): Map<string, Tab> {
-		const windowViews = this.windowTabView.get(windowId);
 		const tabs = new Map<string, Tab>();
-		if (windowViews) {
-			windowViews.forEach((view) => {
-				this.tabMap.forEach((tab, tabId) => {
-					const tabView = this.tabViewMap.get(tabId);
-					if (tabView === view) {
-						tabs.set(tabId, tab);
-					}
-				});
-			});
+		for (const tabId of this.listTabIdsForWindow(windowId)) {
+			const tab = this.tabMap.get(tabId);
+			if (tab) tabs.set(tabId, tab);
 		}
 		return tabs;
+	}
+
+	private listTabIdsForWindow(windowId: number): string[] {
+		const ids = new Set<string>();
+		const views = this.windowTabView.get(windowId) ?? [];
+		for (const [tabId, view] of this.tabViewMap.entries()) {
+			if (views.includes(view)) ids.add(tabId);
+		}
+		for (const [tabId, ownerWindowId] of this.tabWindowMap.entries()) {
+			if (ownerWindowId === windowId) ids.add(tabId);
+		}
+		return [...ids];
 	}
 
 	getActiveTabId(windowId: number): string | undefined {
@@ -1827,11 +2055,16 @@ export class TabService {
 
 			window.contentView.removeChildView(oldView);
 
+			// This is an intentional view replacement, not a tab close. Mark
+			// the old view so its destroyed handler does not delete the tab's
+			// metadata or business data.
+			this.discardedViews.add(oldView);
 			oldView.webContents.close({ waitForBeforeUnload: false });
 
 			const newView = await this.newWebContentsView(window.id, updatedTab);
 
 			this.tabMap.set(tabId, updatedTab);
+			this.tabWindowMap.set(tabId, window.id);
 
 			const windowViews = this.windowTabView.get(window.id);
 			if (!isUndefined(windowViews)) {

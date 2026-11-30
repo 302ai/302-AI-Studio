@@ -30,6 +30,7 @@ import { generalSettingsStorage } from "../storage-service/general-settings-stor
 import { tabStorage } from "../storage-service/tab-storage";
 import { threadStorage } from "../storage-service/thread-storage";
 import { tabService } from "../tab-service";
+import { decideWindowClose, WindowCloseGuard } from "./window-lifecycle";
 
 const logger = createLogger("services");
 
@@ -38,7 +39,9 @@ export class WindowService {
 	private windows: BrowserWindow[] = [];
 	private isCMDQ = false;
 	private settingsWindow: BrowserWindow | null = null;
+	private settingsWindowPromise: Promise<void> | null = null;
 	private isInitializing = false;
+	private readonly closeGuard = new WindowCloseGuard();
 
 	constructor() {
 		emitter.on("general-settings:language-changed", ({ language }) => {
@@ -62,16 +65,30 @@ export class WindowService {
 		if (index !== -1) {
 			this.windows.splice(index, 1);
 		}
+		this.closeGuard.end(windowId);
+		if (this.mainWindowId === windowId) {
+			this.mainWindowId = null;
+		}
+	}
+
+	private getLiveWindows(): BrowserWindow[] {
+		return this.windows.filter((win) => !win.isDestroyed());
+	}
+
+	private getLiveWindowIds(excludeClosing = false): number[] {
+		return this.getLiveWindows()
+			.filter((win) => !excludeClosing || !this.closeGuard.isClosing(win.id))
+			.map((win) => win.id);
 	}
 
 	// ******************************* Public Methods ******************************* //
 	getOrderedWindows(): BrowserWindow[] {
-		return [...this.windows];
+		return this.getLiveWindows();
 	}
 
 	getMainWindow(): BrowserWindow | null {
 		const mainWindow = this.windows.find((win) => win.id === this.mainWindowId);
-		if (isUndefined(mainWindow)) {
+		if (isUndefined(mainWindow) || mainWindow.isDestroyed()) {
 			logger.error("Main window not found");
 			return null;
 		}
@@ -87,7 +104,7 @@ export class WindowService {
 	}
 
 	hasAnyWindows(): boolean {
-		return this.windows.length > 0;
+		return this.getLiveWindows().length > 0;
 	}
 
 	async initShellWindows() {
@@ -224,7 +241,9 @@ export class WindowService {
 			// autoOpenDevTools: !!MAIN_WINDOW_VITE_DEV_SERVER_URL,
 		});
 		shellWebContentsView.webContents.once("did-finish-load", () => {
-			shellWindow.show();
+			if (!shellWindow.isDestroyed()) {
+				shellWindow.show();
+			}
 		});
 
 		this.addWindow(shellWindow);
@@ -276,49 +295,63 @@ export class WindowService {
 		shellWindow.addListener("close", async (e) => {
 			e.preventDefault();
 
-			const windowCount = this.windows.length;
-			const currentWindowId = shellWindow.id;
-			const isMainWindow = this.mainWindowId === currentWindowId;
-			const isLastWindow = windowCount === 1;
-			const isQuittingApp = this.isCMDQ;
-
-			logger.info("closing --->", currentWindowId);
-			logger.info("isMainWindow --->", isMainWindow);
-			logger.info("isLastWindow --->", isLastWindow);
-			logger.info("isQuittingApp --->", isQuittingApp);
-
-			// macOS: Hide the last window instead of closing it (unless quitting with CMD+Q)
-			if (isLastWindow && isMac && !isQuittingApp) {
-				e.preventDefault();
-				shellWindow.hide();
+			// The close handler awaits storage cleanup; Electron can emit a
+			// second "close" while the first is still running. Without this
+			// guard tab/private data cleanup would run twice concurrently.
+			if (!this.closeGuard.begin(shellWindow.id)) {
+				logger.debug(
+					`Window ${shellWindow.id} is already closing, ignoring duplicate close`,
+				);
 				return;
 			}
 
-			// Transfer main window identity if closing main window with other windows remaining
-			if (windowCount > 1 && isMainWindow) {
-				const filteredWindows = this.windows.filter((win) => win.id !== currentWindowId);
-				const successorWindowId = filteredWindows.length > 0 ? filteredWindows[0].id : null;
-				if (successorWindowId) {
-					this.setMainWindow(successorWindowId);
+			const currentWindowId = shellWindow.id;
+			const liveWindowIds = this.getLiveWindowIds(true);
+			if (!liveWindowIds.includes(currentWindowId)) {
+				liveWindowIds.push(currentWindowId);
+			}
+			const decision = decideWindowClose({
+				windowId: currentWindowId,
+				windowIds: liveWindowIds,
+				mainWindowId: this.mainWindowId,
+				isMac,
+				isQuitting: this.isCMDQ,
+			});
+
+			logger.info("closing --->", currentWindowId);
+			logger.info("close decision --->", decision);
+
+			try {
+				// macOS: Hide the last window instead of closing it (unless
+				// quitting with CMD+Q).
+				if (decision.kind === "hide") {
+					if (!shellWindow.isDestroyed()) shellWindow.hide();
+					this.closeGuard.end(currentWindowId);
+					return;
 				}
+
+				if (decision.successorWindowId !== null) {
+					this.setMainWindow(decision.successorWindowId);
+				}
+
+				if (decision.removeTabs) {
+					await tabService.removeWindowTabs(currentWindowId);
+					await tabStorage.removeWindowState(currentWindowId.toString());
+				} else if (decision.cleanupPrivateChats) {
+					// Only cleanup private chat data, don't remove window state
+					await tabService.cleanupPrivateChatData(currentWindowId);
+				}
+
+				// The window may have been destroyed externally while cleanup
+				// was in flight; never call destroy() on a destroyed object.
+				if (!shellWindow.isDestroyed()) {
+					shellWindow.destroy();
+				}
+			} catch (error) {
+				logger.error(`Failed to close window ${currentWindowId}:`, error);
+			} finally {
+				this.closeGuard.end(currentWindowId);
 			}
-
-			// Clean up window data (skip cleanup when quitting app as entire app will exit)
-			// BUT always clean up private chat data even when closing last window
-			const shouldCleanup = !isQuittingApp && (!isMainWindow || windowCount > 1);
-			const shouldCleanupPrivateChats = !isQuittingApp; // Always cleanup private chats unless quitting entire app
-
-			if (shouldCleanup) {
-				logger.info("shouldCleanup ---", true);
-				await tabService.removeWindowTabs(currentWindowId);
-				await tabStorage.removeWindowState(currentWindowId.toString());
-			} else if (shouldCleanupPrivateChats) {
-				logger.info("shouldCleanupPrivateChats ---", true);
-				// Only cleanup private chat data, don't remove window state
-				await tabService.cleanupPrivateChatData(currentWindowId);
-			}
-
-			shellWindow.destroy();
 		});
 
 		shellWindow.addListener("closed", () => {
@@ -349,7 +382,8 @@ export class WindowService {
 		const tabState = await tabStorage.getItemInternal("tab-bar-state");
 		if (tabState) {
 			for (const [windowId, windowData] of Object.entries(tabState)) {
-				const existingTab = windowData.tabs.find(
+				const tabs = Array.isArray(windowData?.tabs) ? windowData.tabs : [];
+				const existingTab = tabs.find(
 					(t) => t.href === href || (t.type === type && t.href),
 				);
 				if (existingTab) {
@@ -366,7 +400,7 @@ export class WindowService {
 						await tabService.focusTabInWindow(targetWindow, existingTab.id);
 
 						// 更新 storage 中的 active 状态
-						const updatedTabs = windowData.tabs.map((t) => ({
+						const updatedTabs = tabs.map((t) => ({
 							...t,
 							active: t.id === existingTab.id,
 						}));
@@ -437,7 +471,8 @@ export class WindowService {
 			// Update storage to set this tab as active
 			const tabState = await tabStorage.getItemInternal("tab-bar-state");
 			if (!isNull(tabState) && tabState[windowId]) {
-				const updatedTabs = tabState[windowId].tabs.map((t) => ({
+				const tabs = Array.isArray(tabState[windowId].tabs) ? tabState[windowId].tabs : [];
+				const updatedTabs = tabs.map((t) => ({
 					...t,
 					active: t.id === tabId,
 				}));
@@ -509,7 +544,7 @@ export class WindowService {
 		triggerTabId: string,
 	): Promise<string | null> {
 		const fromWindow = BrowserWindow.fromWebContents(event.sender);
-		if (isNull(fromWindow)) return null;
+		if (isNull(fromWindow) || fromWindow.isDestroyed()) return null;
 		const triggerTab = tabService.getTabById(triggerTabId);
 		if (isUndefined(triggerTab)) return null;
 
@@ -519,60 +554,76 @@ export class WindowService {
 		const { shellWindow, shellView } = await this.createShellWindow();
 		const newShellWindowId = shellWindow.id;
 
-		tabService.initWindowShellView(newShellWindowId, shellView);
-		await tabService.transferTabToWindow(fromWindow, shellWindow, triggerTabId, triggerTab);
+		try {
+			tabService.initWindowShellView(newShellWindowId, shellView);
+			await tabService.transferTabToWindow(fromWindow, shellWindow, triggerTabId, triggerTab);
 
-		// ========== ATOMIC UPDATE: Update both windows in a single transaction ==========
-		const tabState = await tabStorage.getItemInternal("tab-bar-state");
-		if (isNull(tabState)) return null;
-
-		// Add tab to new window
-		const newShellWindowTabs = [{ ...triggerTab, active: true }];
-		tabState[newShellWindowId.toString()] = { tabs: newShellWindowTabs };
-
-		// Remove tab from source window and handle active state
-		const sourceWindowId = fromWindow.id.toString();
-		if (tabState[sourceWindowId]) {
-			const sourceTabs = tabState[sourceWindowId].tabs;
-			const removedTabIndex = sourceTabs.findIndex((tab) => tab.id === triggerTabId);
-			const wasActive = removedTabIndex !== -1 && sourceTabs[removedTabIndex].active;
-
-			const remainingTabs = sourceTabs.filter((tab) => tab.id !== triggerTabId);
-
-			// If the removed tab was active and there are remaining tabs, activate one
-			if (wasActive && remainingTabs.length > 0) {
-				// Clear all active flags first
-				remainingTabs.forEach((tab) => {
-					tab.active = false;
-				});
-				// Activate the tab at the same index, or the last one if index is out of bounds
-				const newActiveIndex = Math.min(removedTabIndex, remainingTabs.length - 1);
-				remainingTabs[newActiveIndex].active = true;
+			// ========== ATOMIC UPDATE: Update both windows in a single transaction ==========
+			const tabState = await tabStorage.getItemInternal("tab-bar-state");
+			if (isNull(tabState)) {
+				throw new Error("tab-bar-state storage is unavailable");
 			}
 
-			tabState[sourceWindowId] = { tabs: remainingTabs };
-		}
+			// Add tab to new window
+			const newShellWindowTabs = [{ ...triggerTab, active: true }];
+			tabState[newShellWindowId.toString()] = { tabs: newShellWindowTabs };
 
-		// Single atomic write - triggers only ONE sync broadcast
-		await tabStorage.setItemInternal("tab-bar-state", tabState);
-		logger.info(
-			`[WindowService] Atomic update: moved tab ${triggerTabId} from window ${sourceWindowId} to window ${newShellWindowId}`,
-		);
-		// =============================================================================
+			// Remove tab from source window and handle active state
+			const sourceWindowId = fromWindow.id.toString();
+			if (tabState[sourceWindowId]) {
+				const sourceTabs = Array.isArray(tabState[sourceWindowId].tabs)
+					? tabState[sourceWindowId].tabs
+					: [];
+				const removedTabIndex = sourceTabs.findIndex((tab) => tab.id === triggerTabId);
+				const wasActive = removedTabIndex !== -1 && sourceTabs[removedTabIndex].active;
 
-		// If source window has remaining tabs, activate the new active tab's view
-		if (!shouldCloseSourceWindow && tabState[sourceWindowId]?.tabs.length > 0) {
-			const newActiveTab = tabState[sourceWindowId].tabs.find((tab) => tab.active);
-			if (newActiveTab) {
-				await tabService.focusTabInWindow(fromWindow, newActiveTab.id);
+				const remainingTabs = sourceTabs.filter((tab) => tab.id !== triggerTabId);
+
+				// If the removed tab was active and there are remaining tabs, activate one
+				if (wasActive && remainingTabs.length > 0) {
+					// Clear all active flags first
+					remainingTabs.forEach((tab) => {
+						tab.active = false;
+					});
+					// Activate the tab at the same index, or the last one if index is out of bounds
+					const newActiveIndex = Math.min(removedTabIndex, remainingTabs.length - 1);
+					remainingTabs[newActiveIndex].active = true;
+				}
+
+				tabState[sourceWindowId] = { tabs: remainingTabs };
 			}
-		}
 
-		if (shouldCloseSourceWindow) {
-			fromWindow.close();
-		}
+			// Single atomic write - triggers only ONE sync broadcast
+			await tabStorage.setItemInternal("tab-bar-state", tabState);
+			logger.info(
+				`[WindowService] Atomic update: moved tab ${triggerTabId} from window ${sourceWindowId} to window ${newShellWindowId}`,
+			);
+			// =============================================================================
 
-		return newShellWindowId.toString();
+			// If source window has remaining tabs, activate the new active tab's view
+			if (!shouldCloseSourceWindow && tabState[sourceWindowId]?.tabs.length > 0) {
+				const newActiveTab = tabState[sourceWindowId].tabs.find((tab) => tab.active);
+				if (newActiveTab) {
+					await tabService.focusTabInWindow(fromWindow, newActiveTab.id);
+				}
+			}
+
+			if (shouldCloseSourceWindow && !fromWindow.isDestroyed()) {
+				fromWindow.close();
+			}
+
+			return newShellWindowId.toString();
+		} catch (error) {
+			logger.error(
+				`[WindowService] Failed to split tab ${triggerTabId} into new window:`,
+				error,
+			);
+			// Roll back the empty window instead of leaking an unusable shell.
+			if (!shellWindow.isDestroyed()) {
+				shellWindow.destroy();
+			}
+			return null;
+		}
 	}
 
 	async handleMoveTabIntoExistingWindow(
@@ -582,13 +633,13 @@ export class WindowService {
 		insertIndex?: number,
 	) {
 		const fromWindow = BrowserWindow.fromWebContents(event.sender);
-		if (isNull(fromWindow)) return;
+		if (isNull(fromWindow) || fromWindow.isDestroyed()) return;
 
 		const triggerTab = tabService.getTabById(triggerTabId);
 		if (isUndefined(triggerTab)) return;
 
-		const targetWindow = BrowserWindow.fromId(parseInt(windowId));
-		if (isNull(targetWindow)) return;
+		const targetWindow = BrowserWindow.fromId(parseInt(windowId, 10));
+		if (isNull(targetWindow) || targetWindow.isDestroyed()) return;
 
 		// Check source window tabs from memory (before transfer removes it)
 		// Use tabService's in-memory state, not storage (which may already be updated by frontend)
@@ -679,11 +730,14 @@ export class WindowService {
 		screenX: number,
 		screenY: number,
 	): { win: BrowserWindow; windowId: string } | null {
-		const allWindows = BrowserWindow.getAllWindows();
+		// Only shell windows are valid drop targets. Querying every
+		// BrowserWindow would also match the settings window (or transient
+		// helper windows) and trigger tab transfers into it.
+		const allWindows = this.getLiveWindows();
 
 		// Prefer the currently focused window if it contains the point
 		const focused = BrowserWindow.getFocusedWindow();
-		if (focused && !focused.isDestroyed()) {
+		if (focused && !focused.isDestroyed() && allWindows.some((win) => win.id === focused.id)) {
 			const fb = focused.getBounds();
 			const withinFocused =
 				screenX >= fb.x &&
@@ -731,23 +785,53 @@ export class WindowService {
 
 		// If settings window already exists, focus it and navigate
 		if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
-			if (this.settingsWindow.isMinimized()) {
-				this.settingsWindow.restore();
-			}
-			this.settingsWindow.focus();
+			this.focusSettingsWindow(targetRoute);
+			return;
+		}
 
-			// Navigate to the specified route
-			const view = this.settingsWindow.contentView.children[0];
-			if (view instanceof WebContentsView && !view.webContents.isDestroyed()) {
-				const baseUrl = MAIN_WINDOW_VITE_DEV_SERVER_URL || "app://localhost";
-				const url = MAIN_WINDOW_VITE_DEV_SERVER_URL
-					? `${baseUrl}${targetRoute}`
-					: `${baseUrl}?route=${targetRoute.slice(1)}`; // Remove leading /
-				view.webContents.loadURL(url);
+		// Two IPC calls in the same tick must not create two settings windows.
+		if (this.settingsWindowPromise) {
+			await this.settingsWindowPromise;
+			if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+				this.focusSettingsWindow(targetRoute);
 			}
 			return;
 		}
 
+		const creation = this.createSettingsWindow(targetRoute);
+		this.settingsWindowPromise = creation;
+		try {
+			await creation;
+		} finally {
+			if (this.settingsWindowPromise === creation) {
+				this.settingsWindowPromise = null;
+			}
+		}
+	}
+
+	private focusSettingsWindow(targetRoute: string): void {
+		const settingsWindow = this.settingsWindow;
+		if (!settingsWindow || settingsWindow.isDestroyed()) return;
+
+		if (settingsWindow.isMinimized()) {
+			settingsWindow.restore();
+		}
+		settingsWindow.focus();
+
+		// Navigate to the specified route
+		const view = settingsWindow.contentView.children[0];
+		if (view instanceof WebContentsView && !view.webContents.isDestroyed()) {
+			const baseUrl = MAIN_WINDOW_VITE_DEV_SERVER_URL || "app://localhost";
+			const url = MAIN_WINDOW_VITE_DEV_SERVER_URL
+				? `${baseUrl}${targetRoute}`
+				: `${baseUrl}?route=${targetRoute.slice(1)}`; // Remove leading /
+			void view.webContents.loadURL(url).catch((error) => {
+				logger.error("Failed to navigate settings window:", error);
+			});
+		}
+	}
+
+	private async createSettingsWindow(targetRoute: string): Promise<void> {
 		const { shouldUseDarkColors } = nativeTheme;
 		const language = await generalSettingsStorage.getLanguage();
 
@@ -861,22 +945,45 @@ export class WindowService {
 		this.settingsWindow.addListener("close", (e) => {
 			e.preventDefault();
 
-			// Clean up WebContentsView event listeners to prevent memory leaks
-			const view = this.settingsWindow?.contentView.children[0];
-			if (view instanceof WebContentsView && !view.webContents.isDestroyed()) {
-				view.webContents.removeAllListeners();
-				view.webContents.close();
+			const settingsWindow = this.settingsWindow;
+			if (!settingsWindow || settingsWindow.isDestroyed()) {
+				if (this.settingsWindow === settingsWindow) this.settingsWindow = null;
+				return;
 			}
 
-			// Remove the view from contentView before destroying window
-			if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
-				if (view) {
-					this.settingsWindow.contentView.removeChildView(view);
+			try {
+				const view = settingsWindow.contentView.children[0];
+				if (view instanceof WebContentsView) {
+					settingsWindow.contentView.removeChildView(view);
+					// Only close our view's webContents; removeAllListeners()
+					// would also detach Electron-internal listeners and other
+					// service subscriptions.
+					if (!view.webContents.isDestroyed()) {
+						view.webContents.close();
+					}
 				}
-				this.settingsWindow.destroy();
+				settingsWindow.destroy();
+			} catch (error) {
+				logger.warn("Failed to close settings window cleanly:", error);
+				try {
+					if (!settingsWindow.isDestroyed()) settingsWindow.destroy();
+				} catch {
+					// Already gone.
+				}
+			} finally {
+				if (this.settingsWindow === settingsWindow) {
+					this.settingsWindow = null;
+				}
 			}
+		});
 
-			this.settingsWindow = null;
+		// Defensive: any other path that closes the window should reset the
+		// cached reference so the next open creates a fresh window.
+		const createdSettingsWindow = this.settingsWindow;
+		this.settingsWindow.addListener("closed", () => {
+			if (this.settingsWindow === createdSettingsWindow) {
+				this.settingsWindow = null;
+			}
 		});
 	}
 
@@ -894,7 +1001,8 @@ export class WindowService {
 		const tabState = await tabStorage.getItemInternal("tab-bar-state");
 		if (tabState) {
 			for (const [windowId, windowData] of Object.entries(tabState)) {
-				const existingTab = windowData.tabs.find((t) => t.threadId === threadId);
+				const tabs = Array.isArray(windowData?.tabs) ? windowData.tabs : [];
+				const existingTab = tabs.find((t) => t.threadId === threadId);
 				if (existingTab) {
 					// 找到已存在的 tab，focus 到该窗口并激活
 					const numericWindowId = parseInt(windowId, 10);
@@ -909,7 +1017,7 @@ export class WindowService {
 						await tabService.focusTabInWindow(targetWindow, existingTab.id);
 
 						// 更新 storage 中的 active 状态
-						const updatedTabs = windowData.tabs.map((t) => ({
+						const updatedTabs = tabs.map((t) => ({
 							...t,
 							active: t.id === existingTab.id,
 						}));

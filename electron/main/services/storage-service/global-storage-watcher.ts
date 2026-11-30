@@ -2,13 +2,21 @@ import type { FSWatcher } from "chokidar";
 import { watch } from "chokidar";
 import { relative } from "path";
 
+import { KeyedDebouncer } from "./keyed-debouncer";
+
 export class GlobalStorageWatcher {
 	private watcher: FSWatcher | null = null;
 	private subscriptions = new Map<string, Set<(key: string) => void>>();
-	private debounceTimers = new Map<string, NodeJS.Timeout>();
-	private readonly debounceMs = 50;
+	private readonly debouncer: KeyedDebouncer;
+	private readonly debounceMs: number;
 
-	constructor(private storagePath: string) {}
+	constructor(
+		private storagePath: string,
+		options: { debounceMs?: number; debouncer?: KeyedDebouncer } = {},
+	) {
+		this.debounceMs = options.debounceMs ?? 50;
+		this.debouncer = options.debouncer ?? new KeyedDebouncer(this.debounceMs);
+	}
 
 	async start(): Promise<void> {
 		this.watcher = watch(this.storagePath, {
@@ -36,19 +44,15 @@ export class GlobalStorageWatcher {
 	}
 
 	private notifySubscribers(key: string): void {
-		if (this.debounceTimers.has(key)) {
-			clearTimeout(this.debounceTimers.get(key)!);
-		}
-		this.debounceTimers.set(
-			key,
-			setTimeout(() => {
-				this.debounceTimers.delete(key);
-				const callbacks = this.subscriptions.get(key);
-				if (callbacks) {
-					callbacks.forEach((cb) => cb(key));
+		this.debouncer.schedule(key, () => {
+			const callbacks = this.subscriptions.get(key);
+			if (callbacks) {
+				// Copy the set: callbacks may unsubscribe during iteration.
+				for (const cb of [...callbacks]) {
+					cb(key);
 				}
-			}, this.debounceMs),
-		);
+			}
+		});
 	}
 
 	private pathToKey(relativePath: string): string {
@@ -57,8 +61,8 @@ export class GlobalStorageWatcher {
 
 	async dispose(): Promise<void> {
 		await this.watcher?.close();
+		this.watcher = null;
 		this.subscriptions.clear();
-		this.debounceTimers.forEach((t) => clearTimeout(t));
-		this.debounceTimers.clear();
+		this.debouncer.dispose();
 	}
 }
