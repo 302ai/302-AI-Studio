@@ -1,5 +1,8 @@
 import { parseModelCapabilities } from "$lib/utils/model-capabilities.js";
 import type { Model, ModelProvider } from "@shared/types";
+import { fetchJson, isAbortError } from "./request";
+
+const MODELS_TIMEOUT_MS = 30_000;
 
 /**
  * Model API interface functions
@@ -73,67 +76,58 @@ function getRequestHeaders(provider: ModelProvider): Record<string, string> {
 }
 
 /**
- * API model response item interface
- */
-interface ApiModelItem {
-	id: string;
-	name?: string;
-	is_featured?: boolean;
-	is_custom_model?: boolean;
-	openai_compatible?: boolean;
-	[key: string]: unknown;
-}
-
-/**
  * Parse models response based on provider type
  */
-function parseModelsResponse(
-	provider: ModelProvider,
-	data: { data?: ApiModelItem[]; models?: ApiModelItem[]; [key: string]: unknown },
-): Model[] {
-	let modelItems: ApiModelItem[] = [];
-
-	switch (provider.apiType.toLowerCase()) {
-		case "openai":
-		case "302ai":
-		default:
-			modelItems = data.data || [];
-			break;
-
-		case "anthropic":
-			modelItems = data.data || [];
-			break;
-
-		case "gemini":
-		case "google":
-			modelItems = (data.models || []).map((model) => ({
-				...model,
-				id: (model.name || "").replace("models/", ""),
-			}));
-			break;
+function parseModelsResponse(provider: ModelProvider, data: unknown): Model[] {
+	if (!data || typeof data !== "object") {
+		return [];
 	}
 
-	return modelItems.map((modelItem) => {
-		const modelName = modelItem.id;
-		const capabilities = parseModelCapabilities(modelName);
-		// 如果 is_custom_model 为 true，将 isAddedByUser 设置为 true，这样这些模型就能在过滤后的列表中显示出来
-		const isAddedByUser = modelItem.is_custom_model === true;
+	const payload = data as { data?: unknown; models?: unknown };
+	const providerType = provider.apiType.toLowerCase();
+	const source =
+		providerType === "gemini" || providerType === "google" ? payload.models : payload.data;
+	const items: unknown[] = Array.isArray(source) ? source : [];
 
-		return {
-			id: modelName,
-			name: modelName,
-			remark: "",
-			providerId: provider.id,
-			capabilities,
-			type: "language" as const,
-			custom: false,
-			enabled: true,
-			collected: false,
-			isFeatured: modelItem.is_featured ?? false,
-			isAddedByUser,
-			is_custom_model: modelItem.is_custom_model ?? false,
-			openai_compatible: modelItem.openai_compatible ?? true,
-		};
+	return items.flatMap((item): Model[] => {
+		if (!item || typeof item !== "object") {
+			return [];
+		}
+
+		const record = item as Record<string, unknown>;
+		const rawName =
+			providerType === "gemini" || providerType === "google"
+				? typeof record.name === "string"
+					? record.name.replace("models/", "")
+					: ""
+				: typeof record.id === "string"
+					? record.id
+					: "";
+
+		if (!rawName) {
+			return [];
+		}
+
+		const capabilities = parseModelCapabilities(rawName);
+		const isAddedByUser = record.is_custom_model === true;
+
+		return [
+			{
+				id: rawName,
+				name: rawName,
+				remark: "",
+				providerId: provider.id,
+				capabilities,
+				type: "language" as const,
+				custom: false,
+				enabled: true,
+				collected: false,
+				isFeatured: record.is_featured === true,
+				isAddedByUser,
+				is_custom_model: record.is_custom_model === true,
+				openai_compatible: record.openai_compatible !== false,
+			},
+		];
 	});
 }
 
@@ -142,6 +136,7 @@ function parseModelsResponse(
  */
 export async function getModelsByProvider(
 	provider: ModelProvider,
+	signal?: AbortSignal,
 ): Promise<ModelApiResponse<ModelListResponse>> {
 	try {
 		const endpoint = getModelsEndpoint(provider);
@@ -150,21 +145,19 @@ export async function getModelsByProvider(
 			provider.apiType.toLowerCase() === "gemini" ||
 			provider.apiType.toLowerCase() === "google"
 		) {
-			url += `?key=${provider.apiKey}`;
+			url += `?key=${encodeURIComponent(provider.apiKey)}`;
 		}
 
 		const headers = getRequestHeaders(provider);
-
-		const response = await fetch(url, {
-			method: "GET",
-			headers,
-		});
-
-		if (!response.ok) {
-			throw new Error(`API request failed: ${response.status} ${response.statusText}`);
-		}
-
-		const data = await response.json();
+		const data = await fetchJson<unknown>(
+			url,
+			{
+				method: "GET",
+				headers,
+				signal,
+			},
+			{ signal, timeoutMs: MODELS_TIMEOUT_MS },
+		);
 		const models = parseModelsResponse(provider, data);
 
 		return {
@@ -175,6 +168,9 @@ export async function getModelsByProvider(
 			},
 		};
 	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) {
+			throw error;
+		}
 		return {
 			success: false,
 			error: error instanceof Error ? error.message : "Failed to fetch models",
@@ -187,12 +183,19 @@ export async function getModelsByProvider(
  */
 export async function getAllModels(
 	providers: ModelProvider[],
+	signal?: AbortSignal,
 ): Promise<ModelApiResponse<ModelListResponse>> {
 	try {
 		const enabledProviders = providers.filter((p) => p.enabled);
-		const modelPromises = enabledProviders.map((provider) => getModelsByProvider(provider));
+		const modelPromises = enabledProviders.map((provider) =>
+			getModelsByProvider(provider, signal),
+		);
 
 		const results = await Promise.allSettled(modelPromises);
+		if (signal?.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
+
 		const allModels: Model[] = [];
 		const errors: string[] = [];
 
@@ -202,7 +205,9 @@ export async function getAllModels(
 			} else if (result.status === "fulfilled" && !result.value.success) {
 				errors.push(result.value.error || "Unknown error");
 			} else if (result.status === "rejected") {
-				errors.push(result.reason?.message || "Request failed");
+				errors.push(
+					result.reason instanceof Error ? result.reason.message : "Request failed",
+				);
 			}
 		}
 
@@ -215,6 +220,9 @@ export async function getAllModels(
 			error: errors.length > 0 ? `Some requests failed: ${errors.join(", ")}` : undefined,
 		};
 	} catch (error) {
+		if (signal?.aborted || isAbortError(error)) {
+			throw error;
+		}
 		return {
 			success: false,
 			error: error instanceof Error ? error.message : "Failed to fetch all models",

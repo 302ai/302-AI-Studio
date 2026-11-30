@@ -2,9 +2,12 @@ import type { ChatMessage } from "$lib/types/chat";
 import { createLogger } from "@shared/logger";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { Model } from "@shared/types";
+import { fetchJson, isAbortError } from "./request";
 import { withGenerationFallback, type FallbackModelConfig } from "./generation-fallback";
 
 const logger = createLogger("apis");
+
+const GENERATION_TIMEOUT_MS = 60_000;
 
 export interface GenerateSuggestionsRequest {
 	messages: ChatMessage[];
@@ -29,29 +32,34 @@ async function generateSuggestionsRequest(
 	count?: number,
 	signal?: AbortSignal,
 ): Promise<string[]> {
-	const response = await fetch(`http://localhost:${serverPort}/generate-suggestions`, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
+	const data = await fetchJson<GenerateSuggestionsResponse>(
+		`http://localhost:${serverPort}/generate-suggestions`,
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				messages,
+				model: modelId,
+				apiKey: provider?.apiKey,
+				baseUrl: provider?.baseUrl,
+				providerType: provider?.apiType || "openai",
+				language,
+				count: count ?? 3,
+			} satisfies GenerateSuggestionsRequest),
+			signal,
 		},
-		body: JSON.stringify({
-			messages,
-			model: modelId,
-			apiKey: provider?.apiKey,
-			baseUrl: provider?.baseUrl,
-			providerType: provider?.apiType || "openai",
-			language,
-			count: count ?? 3,
-		} satisfies GenerateSuggestionsRequest),
-		signal,
-	});
+		{ signal, timeoutMs: GENERATION_TIMEOUT_MS },
+	);
 
-	if (!response.ok) {
-		throw new Error(`Failed to generate suggestions: ${response.statusText}`);
+	if (!data || !Array.isArray(data.suggestions)) {
+		return [];
 	}
 
-	const data: GenerateSuggestionsResponse = await response.json();
-	return data.suggestions;
+	return data.suggestions.filter(
+		(suggestion): suggestion is string => typeof suggestion === "string",
+	);
 }
 
 export async function generateSuggestions(
@@ -94,7 +102,7 @@ export async function generateSuggestions(
 		return suggestions;
 	} catch (error) {
 		// Don't log abort errors as they are expected when user sends a new message
-		if (error instanceof DOMException && error.name === "AbortError") {
+		if (isAbortError(error) || signal?.aborted) {
 			logger.info("[Suggestions] Generation aborted");
 			return [];
 		}

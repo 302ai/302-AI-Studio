@@ -10,6 +10,7 @@ import {
 } from "@shared/storage/code-agent";
 import { type } from "arktype";
 import JSZip from "jszip";
+import { redactValue } from "../utils/redact";
 import { _302AIKy, create302AIKy } from "./core/_302ai-ky";
 import { localCodeAgentKy } from "./core/code-agent-ky";
 import { getCodeAgentKyByMode, getCodeAgentKyBySandboxId } from "./utils";
@@ -32,19 +33,21 @@ export type SessionInfo = typeof sessionInfoSchema.infer;
  */
 export async function createClaudeCodeSandbox(
 	request: CreateClaudeCodeSandboxRequest,
+	signal?: AbortSignal,
 ): Promise<CreateClaudeCodeSandboxResponse> {
 	try {
-		logger.debug("request", request);
+		logger.debug("request", redactValue(request));
 		const response = await _302AIKy
 			.post("302/claude-code/sandbox/create", {
 				json: {
 					...request,
 					auto_pause_seconds: 30,
 				},
+				signal,
 			})
 			.json();
 
-		logger.debug("createClaudeCodeSandbox response:", response);
+		logger.debug("createClaudeCodeSandbox response:", redactValue(response));
 
 		const validated = createClaudeCodeSandboxResponse(response);
 		if (validated instanceof type.errors) {
@@ -77,6 +80,7 @@ export async function updateClaudeCodeSandbox(
 	llm_model?: string,
 	sandbox_name?: string,
 	max_thinking_token?: number,
+	signal?: AbortSignal,
 ): Promise<UpdateClaudeCodeSandboxResponse> {
 	try {
 		const kyInstance = getCodeAgentKyBySandboxId(sandbox_id);
@@ -89,10 +93,11 @@ export async function updateClaudeCodeSandbox(
 					max_thinking_token,
 					auto_pause_seconds: 30,
 				},
+				signal,
 			})
 			.json();
 
-		logger.debug("[updateClaudeCodeSandbox] response:", response);
+		logger.debug("[updateClaudeCodeSandbox] response:", redactValue(response));
 
 		const validated = updateClaudeCodeSandboxResponse(response);
 		if (validated instanceof type.errors) {
@@ -118,15 +123,17 @@ export type DeleteClaudeCodeSandboxResponse = typeof deleteClaudeCodeSandboxResp
  */
 export async function deleteClaudeCodeSandbox(
 	sandbox_id: string,
+	signal?: AbortSignal,
 ): Promise<DeleteClaudeCodeSandboxResponse> {
 	try {
 		const response = await _302AIKy
 			.post("302/claude-code/sandbox/delete", {
 				json: { sandbox_id },
+				signal,
 			})
 			.json();
 
-		logger.debug("deleteClaudeCodeSandbox response:", response);
+		logger.debug("deleteClaudeCodeSandbox response:", redactValue(response));
 
 		const validated = deleteClaudeCodeSandboxResponse(response);
 		if (validated instanceof type.errors) {
@@ -173,14 +180,15 @@ export type ListClaudeCodeSandboxesResponse = typeof listClaudeCodeSandboxesResp
  */
 export async function listClaudeCodeSandboxes(
 	apiKey?: string,
+	signal?: AbortSignal,
 ): Promise<ListClaudeCodeSandboxesResponse> {
 	try {
 		const response =
 			apiKey && apiKey.trim() !== ""
 				? await create302AIKy(apiKey, await providerStorage.get302AIBaseUrlWithoutV1())
-						.get("302/claude-code/sandbox/list")
+						.get("302/claude-code/sandbox/list", { signal })
 						.json()
-				: await _302AIKy.get("302/claude-code/sandbox/list").json();
+				: await _302AIKy.get("302/claude-code/sandbox/list", { signal }).json();
 
 		const validated = listClaudeCodeSandboxesResponse(response);
 		if (validated instanceof type.errors) {
@@ -208,10 +216,13 @@ export type ListClaudeCodeSessionsResponse = typeof listClaudeCodeSessionsRespon
  */
 export async function listClaudeCodeSessions(
 	sandbox_id: string,
+	signal?: AbortSignal,
 ): Promise<ListClaudeCodeSessionsResponse> {
 	try {
 		const response = await _302AIKy
-			.get(`302/claude-code/sandbox/session?sandbox_id=${sandbox_id}`)
+			.get(`302/claude-code/sandbox/session?sandbox_id=${encodeURIComponent(sandbox_id)}`, {
+				signal,
+			})
 			.json();
 
 		const validated = listClaudeCodeSessionsResponse(response);
@@ -243,6 +254,7 @@ export async function addClaudeCodeSandboxMCP(
 	sandboxId: string,
 	MCPInfos: { url: string; name: string }[],
 	mode: CodeAgentType,
+	signal?: AbortSignal,
 ): Promise<AddMcpSchema> {
 	const commands = MCPInfos.map(
 		(info) => `claude mcp add --transport http ${info.name} ${info.url}`,
@@ -251,6 +263,7 @@ export async function addClaudeCodeSandboxMCP(
 		const response = await getCodeAgentKyByMode(mode)
 			.post("302/claude-code/sandbox/mcp/add", {
 				json: { sandbox_id: sandboxId, mcp_servers: commands },
+				signal,
 			})
 			.json();
 
@@ -296,15 +309,17 @@ export type BatchUploadFileResponse = typeof batchUploadFileResponseSchema.infer
 export async function batchUploadFile(
 	request: BatchUploadFileRequest,
 	mode: CodeAgentType,
+	signal?: AbortSignal,
 ): Promise<BatchUploadFileResponse> {
 	const response = await getCodeAgentKyByMode(mode)
 		.post("302/claude-code/sandbox/file/upload/batch", {
 			json: request,
 			timeout: 300000,
+			signal,
 		})
 		.json();
 
-	logger.debug("[batchUploadFile] Raw response:", JSON.stringify(response, null, 2));
+	logger.debug("[batchUploadFile] Raw response:", redactValue(response));
 
 	const validated = batchUploadFileResponseSchema(response);
 	if (validated instanceof type.errors) {
@@ -330,6 +345,7 @@ export type SkillDetailsResponse = typeof skillDetailsResponseSchema.infer;
 export async function getSkillDetails(
 	skillName: string,
 	builtin: boolean = false,
+	signal?: AbortSignal,
 ): Promise<Skill | null> {
 	try {
 		logger.debug(`[getSkillDetails] Fetching skill: ${skillName}, builtin: ${builtin}`);
@@ -340,10 +356,11 @@ export async function getSkillDetails(
 					mode: "view",
 					builtin,
 				},
+				signal,
 			})
 			.json();
 
-		logger.debug(`[getSkillDetails] Response:`, JSON.stringify(response, null, 2));
+		logger.debug("[getSkillDetails] Response received");
 
 		const validated = skillDetailsResponseSchema(response);
 		if (validated instanceof type.errors) {
@@ -370,6 +387,7 @@ export async function getSkillDetails(
 export async function getSkillContent(
 	skillName: string,
 	builtin: boolean = false,
+	signal?: AbortSignal,
 ): Promise<string | null> {
 	try {
 		logger.debug(`[getSkillContent] Fetching skill zip: ${skillName}, builtin: ${builtin}`);
@@ -381,6 +399,7 @@ export async function getSkillContent(
 				mode: "edit",
 				builtin,
 			},
+			signal,
 		});
 
 		const blob = await response.blob();
@@ -420,10 +439,17 @@ export const localSandboxHealthResponseSchema = type({
 });
 export type LocalSandboxHealthResponse = typeof localSandboxHealthResponseSchema.infer;
 
-export async function getLocalSandboxHealthStatus(): Promise<LocalSandboxHealthResponse> {
+export async function getLocalSandboxHealthStatus(
+	signal?: AbortSignal,
+): Promise<LocalSandboxHealthResponse> {
 	try {
-		const response = await localCodeAgentKy.get("302/claude-code/sandbox/health").json();
-		logger.debug("[getLocalSandboxHealthStatus] Health check response:", response);
+		const response = await localCodeAgentKy
+			.get("302/claude-code/sandbox/health", {
+				signal,
+				timeout: 15_000,
+			})
+			.json();
+		logger.debug("[getLocalSandboxHealthStatus] Health check response:", redactValue(response));
 		const validated = localSandboxHealthResponseSchema(response);
 		if (validated instanceof type.errors) {
 			logger.error("Failed to validate health check response:", validated.summary);

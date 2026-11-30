@@ -1,6 +1,7 @@
 import { createLogger } from "@shared/logger";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { Model } from "@shared/types";
+import { ApiRequestError, isAbortError, sleepWithSignal } from "./request";
 
 const logger = createLogger("apis");
 
@@ -13,8 +14,8 @@ export interface FallbackModelConfig {
 export const DEFAULT_FALLBACK_MODEL_ID = "gpt-4o-mini";
 export const DEFAULT_FALLBACK_RETRY_DELAY_MS = 500;
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+function abortError(): DOMException {
+	return new DOMException("Aborted", "AbortError");
 }
 
 export async function withGenerationFallback<T>(args: {
@@ -27,17 +28,28 @@ export async function withGenerationFallback<T>(args: {
 }): Promise<T | null> {
 	const { operation, model, provider, fallbackConfig, signal, request } = args;
 
+	if (signal?.aborted) {
+		throw abortError();
+	}
+
 	try {
 		// First attempt with configured model
 		return await request(model.id, provider);
 	} catch (error) {
 		// Aborts should never trigger fallback.
-		if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+		if (signal?.aborted || isAbortError(error)) throw abortError();
+
+		// Invalid requests cannot be fixed by switching models.
+		if (error instanceof ApiRequestError && error.status === 400) {
+			logger.error(`${operation} rejected the request:`, error.message);
+			return null;
+		}
+
 		logger.error(`${operation} failed with configured model:`, error);
 
 		logger.debug(`Retrying ${operation} after ${DEFAULT_FALLBACK_RETRY_DELAY_MS}ms...`);
-		await sleep(DEFAULT_FALLBACK_RETRY_DELAY_MS);
-		if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+		await sleepWithSignal(DEFAULT_FALLBACK_RETRY_DELAY_MS, signal);
+		if (signal?.aborted) throw abortError();
 
 		// Determine fallback model/provider
 		let fallbackModelId: string;

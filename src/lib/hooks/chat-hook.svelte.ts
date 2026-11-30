@@ -13,10 +13,7 @@ import { preferencesSettings } from "$lib/stores/preferences-settings.state.svel
 import { persistedProviderState } from "$lib/stores/provider-state.svelte";
 import { sessionState } from "$lib/stores/session-state.svelte";
 import { tabBarState } from "$lib/stores/tab-bar-state.svelte";
-import {
-	clearPendingResultMetadata,
-	pendingResultMetadata,
-} from "$lib/transport/dynamic-chat-transport";
+import { consumePendingResultMetadata } from "$lib/transport/dynamic-chat-transport";
 import type { ChatMessage, MessageMetadata } from "$lib/types/chat";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { Model, ThreadParmas } from "@shared/types";
@@ -28,6 +25,7 @@ type PersistedStateLike<T> = {
 };
 
 export type AfterChatFinishedChatState = {
+	id: string;
 	isStreaming: boolean;
 	isSubmitted: boolean;
 	isGeneratingTitle: boolean;
@@ -129,18 +127,18 @@ export async function onChatFinishPrePersist(
 		chatState.messages = messages;
 	}
 
-	logger.info("onFinish: async ({ messages }) pendingResultMetadata", pendingResultMetadata);
+	const resultMetadata = consumePendingResultMetadata(chatState.id);
+	logger.info("onFinish: async ({ messages }) resultMetadata", resultMetadata);
 	const lastMessageIdx = messages.length - 1;
-	if (codeAgentEnabled && pendingResultMetadata && lastMessageIdx >= 0) {
+	if (codeAgentEnabled && resultMetadata && lastMessageIdx >= 0) {
 		const lastMessage = messages[lastMessageIdx];
 		if (lastMessage.role === "assistant") {
 			lastMessage.metadata = {
 				...(lastMessage.metadata as MessageMetadata),
-				result: pendingResultMetadata,
+				result: resultMetadata,
 			};
-			logger.info("[ChatState] Merged result metadata into message:", pendingResultMetadata);
+			logger.info("[ChatState] Merged result metadata into message:", resultMetadata);
 		}
-		clearPendingResultMetadata();
 	}
 
 	logger.info("onFinish: async ({ messages }) codeAgentEnabled", codeAgentEnabled);
