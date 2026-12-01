@@ -1,0 +1,33 @@
+{
+	"json": {
+		"id": "t-0006",
+		"title": "2026 规划/复盘: 优先级? 与 <边界>",
+		"temperature": null,
+		"topP": null,
+		"frequencyPenalty": null,
+		"presencePenalty": null,
+		"maxTokens": null,
+		"inputValue": "",
+		"attachments": [],
+		"mcpServers": [],
+		"mcpServerIds": [],
+		"isThinkingActive": false,
+		"isOnlineSearchActive": false,
+		"isMCPActive": false,
+		"selectedModel": {
+			"id": "sample-lite",
+			"name": "sample-lite",
+			"type": "language",
+			"providerId": "sample-provider",
+			"capabilities": ["function_call"],
+			"custom": false,
+			"enabled": true,
+			"collected": false,
+			"remark": "",
+			"isFeatured": false
+		},
+		"isPrivateChatActive": false,
+		"apiKeyHash": "deadbeef",
+		"updatedAt": "2026-05-22T15:00:00.000Z"
+	}
+}

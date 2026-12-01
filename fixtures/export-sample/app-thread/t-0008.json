@@ -1,0 +1,32 @@
+{
+	"json": {
+		"id": "t-0008",
+		"title": "无附件线程（回退时间窗口外）",
+		"temperature": null,
+		"topP": null,
+		"frequencyPenalty": null,
+		"presencePenalty": null,
+		"maxTokens": null,
+		"inputValue": "",
+		"attachments": [],
+		"mcpServers": [],
+		"mcpServerIds": [],
+		"isThinkingActive": false,
+		"isOnlineSearchActive": false,
+		"isMCPActive": false,
+		"selectedModel": {
+			"id": "sample-lite",
+			"name": "sample-lite",
+			"type": "language",
+			"providerId": "sample-provider",
+			"capabilities": ["function_call"],
+			"custom": false,
+			"enabled": true,
+			"collected": false,
+			"remark": "",
+			"isFeatured": false
+		},
+		"isPrivateChatActive": false,
+		"apiKeyHash": "deadbeef"
+	}
+}

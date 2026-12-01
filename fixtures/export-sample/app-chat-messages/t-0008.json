@@ -1,0 +1,24 @@
+{
+	"json": [
+		{
+			"id": "u-t-0008-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "六月再来复盘。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0008-01",
+			"role": "assistant",
+			"parts": [{ "type": "step-start" }, { "type": "text", "text": "好的，届时提醒。" }],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-06-12T08:00:00.000Z"
+			}
+		}
+	]
+}

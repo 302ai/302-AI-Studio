@@ -1,0 +1,47 @@
+{
+	"json": [
+		{
+			"id": "u-t-0003-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "这周的个人计划先别公开，帮我排一下。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0003-01",
+			"role": "assistant",
+			"parts": [{ "type": "step-start" }, { "type": "text", "text": "好的，已按私聊处理。" }],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-18T20:01:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0003-02",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "把周五的运动安排挪到周六。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0003-03",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "已调整：周六 08:00 公园慢跑 40 分钟。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-18T20:31:00.000Z"
+			}
+		}
+	]
+}

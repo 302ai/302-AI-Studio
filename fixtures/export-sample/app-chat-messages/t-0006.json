@@ -1,0 +1,47 @@
+{
+	"json": [
+		{
+			"id": "u-t-0006-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "把规划整理成对外版本。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0006-01",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "已整理，文件名需清洗斜杠与冒号。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-22T14:01:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0006-02",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "定稿。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0006-03",
+			"role": "assistant",
+			"parts": [{ "type": "step-start" }, { "type": "text", "text": "定稿版本已输出。" }],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-22T14:31:00.000Z"
+			}
+		}
+	]
+}

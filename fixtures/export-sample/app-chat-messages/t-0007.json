@@ -1,0 +1,79 @@
+{
+	"json": [
+		{
+			"id": "u-t-0007-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "把 report-final.pdf 的要点提取一页摘要。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {},
+				"attachments": [
+					{
+						"id": "att-01",
+						"name": "report-final.pdf",
+						"type": "application/pdf",
+						"size": 52310,
+						"filePath": "/Users/example/Downloads/report-final.pdf"
+					}
+				]
+			}
+		},
+		{
+			"id": "a-t-0007-01",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "摘要见下：核心结论 3 条、风险 2 条。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-06T07:01:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0007-02",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "补上目录页。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0007-03",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "目录页已补，共 5 章。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-06T07:11:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0007-04",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "归档到知识库。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0007-05",
+			"role": "assistant",
+			"parts": [{ "type": "step-start" }, { "type": "text", "text": "归档完成。" }],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-06T07:21:00.000Z"
+			}
+		}
+	]
+}

@@ -1,0 +1,33 @@
+{
+	"json": {
+		"id": "t-0007",
+		"title": "含附件元数据（绝对路径）",
+		"temperature": null,
+		"topP": null,
+		"frequencyPenalty": null,
+		"presencePenalty": null,
+		"maxTokens": null,
+		"inputValue": "",
+		"attachments": [],
+		"mcpServers": [],
+		"mcpServerIds": [],
+		"isThinkingActive": false,
+		"isOnlineSearchActive": false,
+		"isMCPActive": false,
+		"selectedModel": {
+			"id": "sample-lite",
+			"name": "sample-lite",
+			"type": "language",
+			"providerId": "sample-provider",
+			"capabilities": ["function_call"],
+			"custom": false,
+			"enabled": true,
+			"collected": false,
+			"remark": "",
+			"isFeatured": false
+		},
+		"isPrivateChatActive": false,
+		"apiKeyHash": "deadbeef",
+		"updatedAt": "2026-05-06T08:00:00.000Z"
+	}
+}
