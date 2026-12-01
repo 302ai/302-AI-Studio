@@ -88,7 +88,8 @@ jobs:
                       arch: arm64
                     - os: macos-15-large
                       arch: x64
-                    - os: ubuntu-latest
+                    # ubuntu-26.04's rpmbuild breaks electron-installer-redhat's layout; pin until fixed
+                    - os: ubuntu-24.04
                       arch: x64
                     - os: windows-latest
                       arch: x64

@@ -32,7 +32,7 @@ jobs:
                     # - os: macos-latest
                     #   arch: universal
                     #   platform: macos
-                    - os: ubuntu-latest
+                    - os: ubuntu-24.04
                       platform: linux
 
         steps:
@@ -113,7 +113,7 @@ jobs:
                       out/make/zip/**/*
 
             - name: Upload Linux artifacts
-              if: (github.event.inputs.platform == 'all' || github.event.inputs.platform == 'linux') && matrix.os == 'ubuntu-latest'
+              if: (github.event.inputs.platform == 'all' || github.event.inputs.platform == 'linux') && matrix.os == 'ubuntu-24.04'
               uses: actions/upload-artifact@v4
               with:
                   name: linux-build-${{ github.run_number }}
