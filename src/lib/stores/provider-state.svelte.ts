@@ -378,7 +378,7 @@ class ProviderState {
 
 	/**
 	 * Apply a default model for the provider if user hasn't already set a preference
-	 * This is called both after SSO login and after manually adding API key
+	 * This is called after manually adding API key
 	 * Ensures users don't have to manually select a model to start chatting
 	 *
 	 * @param provider - The provider to apply default model for
@@ -456,68 +456,6 @@ class ProviderState {
 				}
 			}
 		}
-	}
-
-	/**
-	 * Create a backup copy of an existing provider with a suffix added to its name.
-	 * @param providerId - The ID of the provider to backup
-	 * @param nameSuffix - The suffix to add to the provider name (e.g., "旧" or "Old")
-	 * @returns The newly created backup provider, or null if the original provider was not found
-	 */
-	createProviderBackup(providerId: string, nameSuffix: string): ModelProvider | null {
-		const originalProvider = this.getProvider(providerId);
-		if (!originalProvider) return null;
-
-		const timestamp = Date.now();
-		const backupProvider: ModelProvider = {
-			...originalProvider,
-			id: `${providerId}-backup-${timestamp}`,
-			name: `${originalProvider.name} - ${nameSuffix}`,
-			custom: true, // Mark as custom so it can be removed
-		};
-
-		this.addProvider(backupProvider);
-
-		// Copy models from original provider to backup provider
-		const originalModels = persistedModelState.current.filter(
-			(model) => model.providerId === providerId,
-		);
-		if (originalModels.length > 0) {
-			const backupModels: Model[] = originalModels.map((model) => ({
-				...model,
-				id: `${model.id}-backup-${timestamp}`,
-				providerId: backupProvider.id,
-			}));
-			persistedModelState.current = [...persistedModelState.current, ...backupModels];
-		}
-
-		return backupProvider;
-	}
-
-	/**
-	 * Clear the API key from the 302.AI provider if it matches the given key
-	 * Also clears all models associated with the provider
-	 * Used when logging out to unlink the associated API key
-	 * @param associatedApiKey - The API key to compare against
-	 * @returns true if the key was cleared, false if it didn't match or provider not found
-	 */
-	async clearAssociatedApiKey(associatedApiKey: string): Promise<boolean> {
-		const provider = this.getProvider("302AI");
-		if (!provider) return false;
-
-		// Only clear if the current API key matches the associated key
-		if (provider.apiKey === associatedApiKey) {
-			this.updateProvider("302AI", { apiKey: "" });
-			// Also clear all models for this provider
-			const removedCount = await this.removeModelsByProvider("302AI");
-			logger.info(
-				`[Provider] Cleared associated API key and ${removedCount} models from 302.AI provider`,
-			);
-			return true;
-		}
-
-		logger.info("API key mismatch, not clearing (user may have modified it)");
-		return false;
 	}
 
 	/**

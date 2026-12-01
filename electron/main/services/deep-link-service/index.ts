@@ -3,7 +3,6 @@ import { createLogger } from "@shared/logger";
 
 const logger = createLogger("services");
 import { broadcastService } from "../broadcast-service";
-import { ssoService } from "../sso-service";
 import { windowService } from "../window-service";
 
 /**
@@ -12,7 +11,6 @@ import { windowService } from "../window-service";
  * Handles all deep links for the ai302studio:// protocol
  *
  * Supported paths:
- * - ai302studio://auth/callback?apikey=xxx - SSO authentication callback
  * - ai302studio://skill/import?url=xxx - Import skill from GitHub URL
  */
 
@@ -96,9 +94,6 @@ export class DeepLinkService {
 			const path = `${parsedUrl.host}${parsedUrl.pathname}`.replace(/\/$/, "");
 
 			switch (path) {
-				case "auth/callback":
-					this.handleAuthCallback(parsedUrl);
-					break;
 				case "skill/import":
 					this.handleSkillImport(parsedUrl);
 					break;
@@ -107,22 +102,6 @@ export class DeepLinkService {
 			}
 		} catch (error) {
 			logger.error("Failed to parse URL:", error);
-		}
-	}
-
-	/**
-	 * Handle SSO authentication callback
-	 * URL: ai302studio://auth/callback?apikey=xxx
-	 */
-	private handleAuthCallback(parsedUrl: URL) {
-		const apiKey = parsedUrl.searchParams.get("apikey");
-		logger.info("Auth callback, API key:", apiKey ? "exists" : "missing");
-
-		if (apiKey) {
-			// Delegate to SSO service for callback handling
-			ssoService.handleSsoCallbackFromServer(apiKey);
-		} else {
-			logger.warn("No API key in auth callback");
 		}
 	}
 

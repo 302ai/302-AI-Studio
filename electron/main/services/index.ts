@@ -19,7 +19,6 @@ import { providerService, ProviderService } from "./provider-service";
 import { SchedulerService, schedulerService } from "./scheduler-service";
 import { GeneralSettingsService, generalSettingsService } from "./settings-service";
 import { ShortcutService, shortcutService } from "./shortcut-service";
-import { SsoService, ssoService } from "./sso-service";
 import { StorageService, storageService } from "./storage-service";
 import { TabService, tabService } from "./tab-service";
 import { ThreadService, threadService } from "./thread-service";
@@ -56,7 +55,6 @@ export {
 	ProviderService,
 	SchedulerService,
 	ShortcutService,
-	SsoService,
 	StorageService,
 	TabService,
 	ThreadService,
@@ -88,7 +86,6 @@ export {
 	providerService,
 	schedulerService,
 	shortcutService,
-	ssoService,
 	storageService,
 	tabService,
 	threadService,

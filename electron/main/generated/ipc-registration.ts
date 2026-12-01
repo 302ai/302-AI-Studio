@@ -3,7 +3,6 @@ import {
 	broadcastService,
 	storageService,
 	generalSettingsService,
-	ssoService,
 	ghostWindowService,
 	shortcutService,
 	localVibeService,
@@ -98,15 +97,6 @@ export function registerIpcHandlers() {
 	ipcMain.handle("generalSettingsService:selectCacheDirectory", (event) =>
 		generalSettingsService.selectCacheDirectory(event),
 	);
-
-	// ssoService service registration
-	ipcMain.handle("ssoService:openSsoLogin", (event, serverPort, language, baseUrl) =>
-		ssoService.openSsoLogin(event, serverPort, language, baseUrl),
-	);
-	ipcMain.handle("ssoService:waitForSsoCallback", (event, timeoutMs) =>
-		ssoService.waitForSsoCallback(event, timeoutMs),
-	);
-	ipcMain.handle("ssoService:cancelSsoLogin", (event) => ssoService.cancelSsoLogin(event));
 
 	// ghostWindowService service registration
 	ipcMain.handle("ghostWindowService:startTracking", (event) =>
@@ -606,9 +596,6 @@ export function registerIpcHandlers() {
 	ipcMain.handle("threadService:removeFavorite", (event, threadId) =>
 		threadService.removeFavorite(event, threadId),
 	);
-	ipcMain.handle("threadService:deleteThreadsByApiKeyHash", (event, apiKeyHash) =>
-		threadService.deleteThreadsByApiKeyHash(event, apiKeyHash),
-	);
 	ipcMain.handle("threadService:clearDeletedModelReferences", (event, deletedModelIds) =>
 		threadService.clearDeletedModelReferences(event, deletedModelIds),
 	);
@@ -662,9 +649,6 @@ export function removeIpcHandlers() {
 	ipcMain.removeHandler("generalSettingsService:clearCache");
 	ipcMain.removeHandler("generalSettingsService:resetCacheToDefault");
 	ipcMain.removeHandler("generalSettingsService:selectCacheDirectory");
-	ipcMain.removeHandler("ssoService:openSsoLogin");
-	ipcMain.removeHandler("ssoService:waitForSsoCallback");
-	ipcMain.removeHandler("ssoService:cancelSsoLogin");
 	ipcMain.removeHandler("ghostWindowService:startTracking");
 	ipcMain.removeHandler("ghostWindowService:stopTracking");
 	ipcMain.removeHandler("ghostWindowService:updateInsertIndex");
@@ -806,7 +790,6 @@ export function removeIpcHandlers() {
 	ipcMain.removeHandler("threadService:renameThread");
 	ipcMain.removeHandler("threadService:addFavorite");
 	ipcMain.removeHandler("threadService:removeFavorite");
-	ipcMain.removeHandler("threadService:deleteThreadsByApiKeyHash");
 	ipcMain.removeHandler("threadService:clearDeletedModelReferences");
 	ipcMain.removeHandler("updaterService:checkForUpdatesManually");
 	ipcMain.removeHandler("updaterService:quitAndInstall");

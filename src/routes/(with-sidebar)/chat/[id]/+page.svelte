@@ -168,7 +168,7 @@
 			},
 		);
 
-		// Listen for apply default model event from SSO login
+		// Listen for apply default model event from provider setup
 		const unsubApplyDefaultModel = window.electronAPI.onApplyDefaultModel(
 			(data: { model: unknown }) => {
 				if (chatState.selectedModel === null && data.model) {

@@ -10,7 +10,6 @@
 	import * as Select from "$lib/components/ui/select/index.js";
 	import { m } from "$lib/paraglide/messages.js";
 	import { persistedModelState, providerState } from "$lib/stores/provider-state.svelte.js";
-	import { userState } from "$lib/stores/user-state.svelte";
 	import { getFilteredModels } from "$lib/utils/model-filters.js";
 	import { Eye, EyeOff } from "@lucide/svelte";
 	import { createLogger } from "@shared/logger";
@@ -233,23 +232,6 @@
 		}
 
 		isLoadingModels = false;
-	}
-
-	function fillApiKeyFromAccount() {
-		// The SSO callback returns the actual API key that should be used
-		const apiKeyToUse = userState.ssoApiKey;
-		if (apiKeyToUse) {
-			apiKeyInput = apiKeyToUse;
-
-			// 立即保存，不使用防抖
-			if (formData.id) {
-				providerState.updateProvider(formData.id, {
-					apiKey: apiKeyInput,
-				});
-			}
-
-			toast.success(m.text_provider_update_success({ name: formData.name }));
-		}
 	}
 
 	function handleAddModel() {
@@ -502,25 +484,6 @@
 						>
 							{m.text_get_api_key()}
 						</a>
-						{#if formData.id === "302AI"}
-							<span class="text-muted-foreground/50">|</span>
-							{#if userState.isLoggedIn}
-								<button
-									class="text-primary cursor-pointer hover:underline"
-									onclick={fillApiKeyFromAccount}
-								>
-									<!-- @ts-expect-error - text_use_account_api_key may not exist in all locales -->
-									{m.text_use_account_api_key()}
-								</button>
-							{:else}
-								<a
-									href="/settings/account-settings"
-									class="text-primary hover:underline"
-								>
-									{m.text_login_to_get_api_key()}
-								</a>
-							{/if}
-						{/if}
 					</p>
 				{/if}
 			</div>
