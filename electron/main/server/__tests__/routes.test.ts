@@ -290,6 +290,24 @@ describe("chat routes", () => {
 		});
 	});
 
+	it("accepts the renderer's null/false optional parameter encodings", async () => {
+		const response = await post(
+			"/chat/302ai",
+			chatBody({
+				temperature: null,
+				maxTokens: null,
+				frequencyPenalty: null,
+				presencePenalty: null,
+				workspacePath: false,
+				thinkingBudget: false,
+				vibeMode: false,
+			}),
+		);
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain("mock-response-text");
+	});
+
 	it("forwards Anthropic and Gemini requests to their providers", async () => {
 		const anthropicResponse = await post(
 			"/chat/anthropic",

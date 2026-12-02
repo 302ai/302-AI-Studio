@@ -107,6 +107,17 @@ const skillSchema = z
 	.passthrough();
 
 /**
+ * The renderer encodes unset sampling params as `null` and disabled code-agent
+ * fields as `false`; for optional request fields both mean "not provided".
+ */
+function optionalWithAbsent<T extends z.ZodType>(schema: T) {
+	return z.preprocess(
+		(value) => (value === null || value === false ? undefined : value),
+		schema.optional(),
+	);
+}
+
+/**
  * Strict schema for all five chat routes. Sampling ranges are intentionally
  * broad (providers differ) but reject structurally invalid and out-of-range
  * values before they reach an upstream model.
@@ -116,11 +127,11 @@ export const chatRequestSchema = z
 		baseUrl: z.string().min(1).optional(),
 		model: z.string().min(1).optional(),
 		apiKey: z.string().optional(),
-		temperature: z.number().min(0).max(2).optional(),
+		temperature: optionalWithAbsent(z.number().min(0).max(2)),
 		topP: z.number().min(0).max(1).optional(),
-		maxTokens: z.number().int().positive().max(1_000_000).optional(),
-		frequencyPenalty: z.number().min(-2).max(2).optional(),
-		presencePenalty: z.number().min(-2).max(2).optional(),
+		maxTokens: optionalWithAbsent(z.number().int().positive().max(1_000_000)),
+		frequencyPenalty: optionalWithAbsent(z.number().min(-2).max(2)),
+		presencePenalty: optionalWithAbsent(z.number().min(-2).max(2)),
 		isThinkingActive: z.boolean().optional(),
 		isOnlineSearchActive: z.boolean().optional(),
 		isOCRActive: z.boolean().optional(),
@@ -141,10 +152,10 @@ export const chatRequestSchema = z
 		isCreateSkillMode: z.boolean().optional(),
 		inPlanMode: z.boolean().optional(),
 		inTaskOrchestrationMode: z.boolean().optional(),
-		workspacePath: z.string().max(4096).optional(),
-		thinkingBudget: thinkingBudgetSchema.optional(),
+		workspacePath: optionalWithAbsent(z.string().max(4096)),
+		thinkingBudget: optionalWithAbsent(thinkingBudgetSchema),
 		reasoningEffort: thinkingBudgetSchema.optional(),
-		vibeMode: codeAgentTypeSchema.optional(),
+		vibeMode: optionalWithAbsent(codeAgentTypeSchema),
 		agentType: z.number().int().min(0).max(1000).optional(),
 		contextSummary: z.string().max(1_000_000).optional(),
 		compressedMessageCount: z.number().int().min(0).max(100_000).optional(),
