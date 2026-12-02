@@ -1,0 +1,476 @@
+{
+	"json": [
+		{
+			"id": "u-t-0001-00",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 1 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-00",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 1 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 1。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:00:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-01",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 2 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-01",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 2 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 2。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:03:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-02",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 3 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-02",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 3 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 3。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:06:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-03",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 4 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-03",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 4 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 4。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:09:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-04",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 5 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-04",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 5 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 5。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:12:00.000Z",
+				"feedback": "like"
+			}
+		},
+		{
+			"id": "u-t-0001-05",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 6 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-05",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 6 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 6。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:15:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-06",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 7 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-06",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 7 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 7。"
+				},
+				{
+					"type": "reasoning",
+					"text": "用户要求价格梯度，先对齐三档订阅定义再给对照表。",
+					"providerMetadata": null,
+					"state": "done"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:18:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-07",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 8 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-07",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 8 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 8。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:21:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-08",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 9 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-08",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 9 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 9。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:24:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-09",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 10 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-09",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 10 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 10。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:27:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-10",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 11 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-10",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 11 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 11。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:30:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-11",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 12 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-11",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 12 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 12。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:33:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-12",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 13 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-12",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 13 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 13。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:36:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-13",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 14 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-13",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 14 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 14。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:39:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0001-14",
+			"role": "user",
+			"parts": [
+				{
+					"type": "text",
+					"text": "第 15 轮：补充竞品的价格梯度与渠道策略，保持结论可复核。"
+				}
+			],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0001-14",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{
+					"type": "text",
+					"text": "第 15 轮结论：按年化口径对比，A 档定价高于同业中位 12%，C 档偏低。表格行 15。"
+				}
+			],
+			"metadata": {
+				"model": "sample-large",
+				"provider": "ai302",
+				"createdAt": "2026-05-13T10:42:00.000Z"
+			}
+		}
+	]
+}

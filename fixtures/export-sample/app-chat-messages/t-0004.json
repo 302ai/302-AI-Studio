@@ -1,0 +1,50 @@
+{
+	"json": [
+		{
+			"id": "u-t-0004-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "跨月整理交付物清单。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0004-01",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "清单已生成，共 12 项。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-04-30T22:01:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0004-02",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "确认，收尾。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0004-03",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "已确认，线程状态更新。" }
+			],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-01T00:00:00.500Z"
+			}
+		}
+	]
+}

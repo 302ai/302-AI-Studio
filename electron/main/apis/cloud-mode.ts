@@ -32,12 +32,15 @@ const logger = createLogger("apis");
  * @param apiKey - Optional API key to use instead of the stored one
  * @returns List of available instances
  */
-export async function listInstances(apiKey?: string): Promise<ListInstancesResponse> {
+export async function listInstances(
+	apiKey?: string,
+	signal?: AbortSignal,
+): Promise<ListInstancesResponse> {
 	try {
 		const kyInstance = apiKey
 			? create302AIKy(apiKey, await providerStorage.get302AIBaseUrlWithoutV1())
 			: _302AIKy;
-		const response = await kyInstance.get("302/swas/instances").json();
+		const response = await kyInstance.get("302/swas/instances", { signal }).json();
 
 		checkErrorResponse(response, "SWAS_LIST_INSTANCE_FAILED", "Failed to list instances");
 
@@ -59,7 +62,10 @@ export async function listInstances(apiKey?: string): Promise<ListInstancesRespo
  * @param request - Instance name and optional openclaw config content
  * @returns Restart docker response with instance name
  */
-export async function restartDocker(request: RestartDockerRequest): Promise<RestartDockerResponse> {
+export async function restartDocker(
+	request: RestartDockerRequest,
+	signal?: AbortSignal,
+): Promise<RestartDockerResponse> {
 	try {
 		const requestBody = restartDockerRequestSchema(request);
 		if (requestBody instanceof type.errors) {
@@ -67,7 +73,7 @@ export async function restartDocker(request: RestartDockerRequest): Promise<Rest
 		}
 
 		const response = await _302AIKy
-			.post("302/swas/instances/openclaw/restart", { json: requestBody })
+			.post("302/swas/instances/openclaw/restart", { json: requestBody, signal })
 			.json();
 
 		checkErrorResponse(response, "SWAS_REBOOT_FAILED", "Failed to restart docker");
@@ -89,7 +95,10 @@ export async function restartDocker(request: RestartDockerRequest): Promise<Rest
  * @param request - Instance name and file paths to read
  * @returns Read files response with file contents
  */
-export async function readInstanceFiles(request: ReadFilesRequest): Promise<ReadFilesResponse> {
+export async function readInstanceFiles(
+	request: ReadFilesRequest,
+	signal?: AbortSignal,
+): Promise<ReadFilesResponse> {
 	try {
 		const requestBody = readFilesRequestSchema(request);
 		if (requestBody instanceof type.errors) {
@@ -97,7 +106,7 @@ export async function readInstanceFiles(request: ReadFilesRequest): Promise<Read
 		}
 
 		const response = await _302AIKy
-			.post("302/swas/instances/files/read", { json: requestBody })
+			.post("302/swas/instances/files/read", { json: requestBody, signal })
 			.json();
 
 		checkErrorResponse(response, "UNKNOWN_ERROR", "Failed to read files");
@@ -122,10 +131,12 @@ export async function readInstanceFiles(request: ReadFilesRequest): Promise<Read
 export async function getSandboxHealthStatus(
 	ip: string,
 	port: number,
+	signal?: AbortSignal,
 ): Promise<SandboxHealthResponse> {
 	try {
 		const response = await _302AIKy(
 			new URL(`http://${ip}:${port}/302/claude-code/sandbox/health`),
+			{ signal, timeout: 15_000 },
 		).json();
 
 		const validated = sandboxHealthResponseSchema(response);

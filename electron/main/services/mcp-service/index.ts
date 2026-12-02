@@ -3,9 +3,27 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { createLogger } from "@shared/logger";
 import type { McpServer } from "@shared/storage/mcp";
-import { type IpcMainInvokeEvent } from "electron";
+import type { ToolSet } from "ai";
+import type { IpcMainInvokeEvent } from "electron";
+import { redactString } from "../../utils/redact";
 
 const logger = createLogger("services");
+
+const MCP_CONNECT_TIMEOUT_MS = 30_000;
+const MCP_TOOLS_TIMEOUT_MS = 30_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+	});
+
+	return Promise.race([promise, timeout]).finally(() => {
+		if (timer) {
+			clearTimeout(timer);
+		}
+	});
+}
 
 interface MCPClientWrapper {
 	mcpClient: Awaited<ReturnType<typeof createMCPClient>>;
@@ -16,9 +34,9 @@ export class McpService {
 	private clients = new Map<string, MCPClientWrapper>();
 
 	async createClient(server: McpServer): Promise<MCPClientWrapper | null> {
-		try {
-			let transport: Transport;
+		let transport: Transport | null = null;
 
+		try {
 			if (server.type === "stdio") {
 				if (!server.command) {
 					throw new Error("stdio server requires command");
@@ -28,7 +46,10 @@ export class McpService {
 				const command = parts[0];
 				const args = parts.slice(1);
 
-				logger.debug("Creating stdio transport:", { command, args });
+				logger.debug("Creating stdio transport:", {
+					command: redactString(command),
+					args: args.map((arg) => redactString(arg)),
+				});
 				logger.debug("Current PATH:", process.env.PATH);
 
 				const envVars = {
@@ -72,7 +93,11 @@ export class McpService {
 				throw new Error(`Unsupported MCP server type: ${server.type}`);
 			}
 
-			const mcpClient = await createMCPClient({ transport });
+			const mcpClient = await withTimeout(
+				createMCPClient({ transport }),
+				MCP_CONNECT_TIMEOUT_MS,
+				`MCP client connection timed out after ${MCP_CONNECT_TIMEOUT_MS}ms`,
+			);
 
 			const wrapper: MCPClientWrapper = {
 				mcpClient,
@@ -84,12 +109,18 @@ export class McpService {
 		} catch (error) {
 			logger.error(`[MCP] Failed to create MCP client for server ${server.name}:`, error);
 
+			try {
+				await transport?.close?.();
+			} catch {
+				// Best-effort cleanup.
+			}
+
 			if (
 				error instanceof Error &&
 				(error.message.includes("ENOENT") || error.message.includes("command not found"))
 			) {
 				logger.error(
-					`[MCP] Command not found: ${server.command}. This may be due to PATH issues.`,
+					`[MCP] Command not found: ${redactString(server.command ?? "")}. This may be due to PATH issues.`,
 				);
 				logger.error(`[MCP] Current PATH: ${process.env.PATH}`);
 				logger.error(
@@ -113,6 +144,8 @@ export class McpService {
 		}>;
 		error?: string;
 	}> {
+		let wrapper: MCPClientWrapper | null = null;
+
 		try {
 			// Always close and recreate client to ensure we use the latest configuration
 			const existingWrapper = this.clients.get(server.id);
@@ -125,12 +158,16 @@ export class McpService {
 				}
 			}
 
-			const wrapper = await this.createClient(server);
+			wrapper = await this.createClient(server);
 			if (!wrapper) {
 				return { isOk: false, error: "Failed to create MCP client" };
 			}
 
-			const toolsObject = await wrapper.mcpClient.tools();
+			const toolsObject = await withTimeout(
+				wrapper.mcpClient.tools(),
+				MCP_TOOLS_TIMEOUT_MS,
+				`MCP tool discovery timed out after ${MCP_TOOLS_TIMEOUT_MS}ms`,
+			);
 			const tools = Object.entries(toolsObject).map(([name, _tool]) => {
 				// Try to serialize the inputSchema
 				let inputSchema: Record<string, unknown> = {};
@@ -172,6 +209,14 @@ export class McpService {
 			return { isOk: true, tools };
 		} catch (error) {
 			logger.error(`Failed to get tools from server ${server.name}:`, error);
+			if (wrapper) {
+				try {
+					await wrapper.mcpClient.close();
+				} catch {
+					// Best-effort cleanup.
+				}
+				this.clients.delete(server.id);
+			}
 			return { isOk: false, error: String(error) };
 		}
 	}
@@ -223,7 +268,7 @@ export class McpService {
 		return wrapper.mcpClient;
 	}
 
-	async getToolsFromServerIds(serverIds: string[], allServers: McpServer[]) {
+	async getToolsFromServerIds(serverIds: string[], allServers: McpServer[]): Promise<ToolSet> {
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const allTools: Record<string, any> = {};
 
@@ -240,7 +285,11 @@ export class McpService {
 			}
 
 			try {
-				const tools = await mcpClient.tools();
+				const tools = await withTimeout(
+					mcpClient.tools(),
+					MCP_TOOLS_TIMEOUT_MS,
+					`MCP tool discovery timed out after ${MCP_TOOLS_TIMEOUT_MS}ms`,
+				);
 				// Add server ID prefix to each tool name to track which server it belongs to
 				for (const [toolName, toolDef] of Object.entries(tools)) {
 					const prefixedName = `${toolName}__${serverId}`;
@@ -248,10 +297,16 @@ export class McpService {
 				}
 			} catch (error) {
 				logger.error(`Failed to get tools from server ${server.name}:`, error);
+				try {
+					await mcpClient.close();
+				} catch {
+					// Best-effort cleanup.
+				}
+				this.clients.delete(serverId);
 			}
 		}
 
-		return allTools;
+		return allTools as ToolSet;
 	}
 }
 

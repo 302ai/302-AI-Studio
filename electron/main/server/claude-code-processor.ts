@@ -168,28 +168,31 @@ class ClaudeCodeProcessor {
 	private resultMetadata: any = null;
 	// Track the current SSE event type for handling non-JSON error payloads
 	private currentSSEEventType: string | null = null;
+	// Ensure the AI SDK stream receives exactly one [DONE] marker.
+	private hasEmittedDone = false;
+	private upstreamDoneSeen = false;
 
 	/**
 	 * Parse a raw SSE event block into its event type and concatenated data.
 	 * Handles multi-line payloads where continuation lines lack a "data:" prefix.
 	 */
 	private parseSSEEvent(raw: string): { eventType: string | null; data: string | null } {
-		const lines = raw.split("\n");
 		let eventType: string | null = null;
 		const dataLines: string[] = [];
 		let hasData = false;
 
-		for (const line of lines) {
-			if (line.startsWith("event:")) {
-				eventType = line.substring(6).trim();
-			} else if (line.startsWith("data: ")) {
-				dataLines.push(line.substring(6));
+		for (const line of raw.split("\n")) {
+			const normalizedLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+			if (normalizedLine.startsWith("event:")) {
+				eventType = normalizedLine.substring(6).trim();
+			} else if (normalizedLine.startsWith("data: ")) {
+				dataLines.push(normalizedLine.substring(6));
 				hasData = true;
-			} else if (line.startsWith("data:")) {
-				dataLines.push(line.substring(5));
+			} else if (normalizedLine.startsWith("data:")) {
+				dataLines.push(normalizedLine.substring(5));
 				hasData = true;
-			} else if (hasData && line.trim()) {
-				dataLines.push(line);
+			} else if (hasData && normalizedLine.trim()) {
+				dataLines.push(normalizedLine);
 			}
 		}
 
@@ -211,7 +214,8 @@ class ClaudeCodeProcessor {
 	}
 
 	processSSEChunk(chunk: string): string {
-		this.buffer += chunk;
+		// Normalize CRLF (including a split \r\n across chunks) before framing.
+		this.buffer += chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
 		// SSE events are separated by double newlines
 		const events = this.buffer.split("\n\n");
@@ -260,10 +264,13 @@ class ClaudeCodeProcessor {
 
 		const jsonStr = line.substring(6).trim();
 
-		// Handle [DONE] marker
+		// Handle [DONE] marker. The processor owns the final marker so the
+		// message-metadata/finish ordering stays valid; remember that upstream
+		// finished and flush exactly one marker at the end.
 		if (jsonStr === "[DONE]") {
 			this.currentSSEEventType = null;
-			return "data: [DONE]";
+			this.upstreamDoneSeen = true;
+			return null;
 		}
 
 		try {
@@ -294,7 +301,13 @@ class ClaudeCodeProcessor {
 		}
 	}
 
-	private transformEvent(data: ClaudeCodeEvent): string | null {
+	private transformEvent(data: ClaudeCodeEvent | null): string | null {
+		// `JSON.parse("null")` and primitive payloads are valid JSON but invalid
+		// SSE events; ignore them instead of throwing.
+		if (!data || typeof data !== "object") {
+			return null;
+		}
+
 		// Skip 302.AI Claude Code specific metadata events
 		if (data.type === "alias_info" || data.type === "system") {
 			return null;
@@ -368,14 +381,22 @@ class ClaudeCodeProcessor {
 
 	private handleOpenClawModelEvent(data: ClaudeCodeEvent): ClaudeCodeEvent | null {
 		const choices = data.choices;
-		if (!choices) return null;
+		if (!choices || choices.length === 0) return null;
 
-		const contentJson = choices[0].delta.content ?? "";
-		if (!isJSON(contentJson)) return null;
+		const contentJson = choices[0]?.delta?.content ?? "";
+		if (!contentJson || !isJSON(contentJson)) return null;
 
-		const contentObj = JSON.parse(contentJson);
-		if (contentObj.type === "result" || contentObj.type === "pre_deploy_check") {
-			data = contentObj;
+		try {
+			const contentObj = JSON.parse(contentJson) as ClaudeCodeEvent;
+			if (
+				contentObj &&
+				typeof contentObj === "object" &&
+				(contentObj.type === "result" || contentObj.type === "pre_deploy_check")
+			) {
+				return contentObj;
+			}
+		} catch {
+			return null;
 		}
 
 		return data;
@@ -479,7 +500,10 @@ class ClaudeCodeProcessor {
 		// Send error event with message from upstream
 		const errorEvent = {
 			type: "error",
-			errorText: data.error.message,
+			errorText:
+				typeof data?.error?.message === "string"
+					? data.error.message
+					: "Unknown upstream error",
 		};
 		results.push(`data: ${JSON.stringify(errorEvent)}`);
 
@@ -493,7 +517,8 @@ class ClaudeCodeProcessor {
 	}
 
 	private handleResultEvent(data: ClaudeCodeEvent): string | null {
-		const contentStr = data.choices?.[0]?.delta?.content ?? data.result ?? data.content ?? "";
+		const rawContent = data.choices?.[0]?.delta?.content ?? data.result ?? data.content ?? "";
+		const contentStr = typeof rawContent === "string" ? rawContent : "";
 
 		// Extract result files from content
 		// Matches various markers: -, *, +, or just the path at the start of a line
@@ -1030,17 +1055,33 @@ class ClaudeCodeProcessor {
 		return null;
 	}
 
+	private takeDoneMarker(): string {
+		if (this.hasEmittedDone) {
+			return "";
+		}
+		this.hasEmittedDone = true;
+		return "data: [DONE]";
+	}
+
 	flushBuffer(): string {
 		if (this.buffer.trim() === "") {
-			// If buffer is empty but we have a pending finish event, send it now
+			// If the buffer is empty but we still owe the client a finish
+			// event, send it now (followed by exactly one [DONE] marker).
 			if (this.pendingFinishEvent) {
-				const result = this.pendingFinishEvent + "\n\n" + "data: [DONE]\n\n";
+				const finishEvent = this.pendingFinishEvent;
 				this.pendingFinishEvent = null;
+				const doneMarker = this.takeDoneMarker();
 				logger.info(
 					"[ClaudeCodeProcessor] Stream completed, sent finish event and [DONE] marker",
 				);
-				return result;
+				return [finishEvent, doneMarker].filter(Boolean).join("\n\n") + "\n\n";
 			}
+
+			if (this.upstreamDoneSeen) {
+				const doneMarker = this.takeDoneMarker();
+				return doneMarker ? `${doneMarker}\n\n` : "";
+			}
+
 			return "";
 		}
 
@@ -1059,15 +1100,21 @@ class ClaudeCodeProcessor {
 			result = finalLine ? `${finalLine}\n\n` : "";
 		}
 
-		// If we have a pending finish event, append it with [DONE] marker
 		if (this.pendingFinishEvent) {
 			result += this.pendingFinishEvent + "\n\n";
-			// CRITICAL: Send [DONE] marker after finish event per AI SDK SSE protocol
-			result += "data: [DONE]\n\n";
 			this.pendingFinishEvent = null;
+			const doneMarker = this.takeDoneMarker();
+			if (doneMarker) {
+				result += `${doneMarker}\n\n`;
+			}
 			logger.info(
 				"[ClaudeCodeProcessor] Stream completed, sent finish event and [DONE] marker",
 			);
+		} else if (this.upstreamDoneSeen) {
+			const doneMarker = this.takeDoneMarker();
+			if (doneMarker) {
+				result += `${doneMarker}\n\n`;
+			}
 		}
 
 		return result;
@@ -1108,51 +1155,76 @@ function interceptSSEResponse(response: Response, processor: ClaudeCodeProcessor
 	const reader = originalStream.getReader();
 	const decoder = new TextDecoder();
 	const encoder = new TextEncoder();
+	let cancelled = false;
+	let closed = false;
 
-	const transformedStream = new ReadableStream({
+	const transformedStream = new ReadableStream<Uint8Array>({
 		async start(controller) {
 			try {
-				while (true) {
+				while (!cancelled) {
 					const { done, value } = await reader.read();
 
 					if (done) {
 						const finalChunk = processor.flushBuffer();
-						if (finalChunk) {
-							controller.enqueue(encoder.encode(finalChunk));
+						if (finalChunk && !cancelled) {
+							try {
+								controller.enqueue(encoder.encode(finalChunk));
+							} catch {
+								cancelled = true;
+							}
 						}
-						controller.close();
 						break;
 					}
 
 					const chunk = decoder.decode(value, { stream: true });
 
 					// Debug: Log raw SSE chunk
-					logger.info("[ClaudeCodeProcessor] Raw SSE chunk:", chunk);
+					logger.debug("[ClaudeCodeProcessor] Raw SSE chunk:", chunk);
 
 					const processedChunk = processor.processSSEChunk(chunk);
 
-					if (processedChunk) {
+					if (processedChunk && !cancelled) {
 						// Debug: Log processed SSE chunk
-						logger.info("[ClaudeCodeProcessor] Processed SSE chunk:", processedChunk);
+						logger.debug("[ClaudeCodeProcessor] Processed SSE chunk:", processedChunk);
 						try {
 							controller.enqueue(encoder.encode(processedChunk));
-						} catch (_error) {
+						} catch (error) {
 							// Client disconnected or controller closed
-							logger.info(
+							logger.debug(
 								"[ClaudeCodeProcessor] Controller closed, stopping stream",
-								_error,
+								error,
 							);
-							reader.cancel().catch(() => {
-								// Ignore cancel errors
-							});
+							cancelled = true;
+							await reader.cancel().catch(() => undefined);
 							break;
 						}
 					}
 				}
 			} catch (error) {
-				logger.error("[ClaudeCodeProcessor] Error processing chunk:", error);
-				controller.error(error);
+				if (!cancelled) {
+					logger.error("[ClaudeCodeProcessor] Error processing chunk:", error);
+					closed = true;
+					try {
+						controller.error(error);
+					} catch {
+						// Controller already closed.
+					}
+					await reader.cancel().catch(() => undefined);
+				}
+			} finally {
+				if (!cancelled && !closed) {
+					closed = true;
+					try {
+						controller.close();
+					} catch {
+						// Already closed by the runtime.
+					}
+				}
 			}
+		},
+		cancel() {
+			cancelled = true;
+			void reader.cancel().catch(() => undefined);
 		},
 	});
 

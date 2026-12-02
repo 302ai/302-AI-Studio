@@ -2,7 +2,10 @@ import type { ChatMessage } from "$lib/types/chat";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { Model } from "@shared/types";
 import { normalizeGeneratedTitleResult } from "@shared/utils/title-generation";
+import { ApiRequestError, fetchJson } from "./request";
 import { withGenerationFallback, type FallbackModelConfig } from "./generation-fallback";
+
+const GENERATION_TIMEOUT_MS = 60_000;
 
 export type { FallbackModelConfig } from "./generation-fallback";
 
@@ -35,29 +38,35 @@ async function generateTitleRequest(
 	isFirstGeneration?: boolean,
 	signal?: AbortSignal,
 ): Promise<GenerateTitleResult> {
-	const response = await fetch(`http://localhost:${serverPort}/generate-title`, {
-		signal,
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
+	const data = await fetchJson<GenerateTitleResponse>(
+		`http://localhost:${serverPort}/generate-title`,
+		{
+			signal,
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({
+				messages,
+				model: modelId,
+				apiKey: provider?.apiKey,
+				baseUrl: provider?.baseUrl,
+				providerType: provider?.apiType || "openai",
+				previousSummary,
+				isFirstGeneration,
+			} satisfies GenerateTitleRequest),
 		},
-		body: JSON.stringify({
-			messages,
-			model: modelId,
-			apiKey: provider?.apiKey,
-			baseUrl: provider?.baseUrl,
-			providerType: provider?.apiType || "openai",
-			previousSummary,
-			isFirstGeneration,
-		} satisfies GenerateTitleRequest),
-	});
+		{ signal, timeoutMs: GENERATION_TIMEOUT_MS },
+	);
 
-	if (!response.ok) {
-		throw new Error(`Failed to generate title: ${response.statusText}`);
+	if (!data || typeof data !== "object") {
+		throw new ApiRequestError("Invalid title generation response", "INVALID_RESPONSE");
 	}
 
-	const data: GenerateTitleResponse = await response.json();
-	return normalizeGeneratedTitleResult(data);
+	return normalizeGeneratedTitleResult({
+		title: typeof data.title === "string" ? data.title : "",
+		summary: typeof data.summary === "string" ? data.summary : "",
+	});
 }
 
 export async function generateTitle(

@@ -1646,7 +1646,10 @@ export const chat = new Chat({
 				case "gemini":
 					return `http://localhost:${port}/chat/gemini`;
 				default:
-					return `http://localhost:${port}/chat/302`;
+					// No provider selected yet (or an unknown provider): the local
+					// 302.AI route is the safe default. `/chat/302` never existed on
+					// the server, so the old fallback always produced a 404.
+					return `http://localhost:${port}/chat/302ai`;
 			}
 		},
 		body: () => {

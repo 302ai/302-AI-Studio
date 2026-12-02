@@ -1,9 +1,12 @@
 import { createLogger } from "@shared/logger";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { Model } from "@shared/types";
-import ky from "ky";
+import { fetchJsonWithRetry } from "./request";
 
 const logger = createLogger("apis");
+
+const TASK_DECOMPOSE_TIMEOUT_MS = 300_000;
+const TASK_DECOMPOSE_RETRIES = 3;
 
 export interface DecomposeTaskRequest {
 	requirement: string;
@@ -36,31 +39,41 @@ export async function decomposeTasks(
 	logger.debug("[TaskDecomposer] Starting task decomposition with model:", model.id);
 
 	try {
-		const data: DecomposeTaskResponse = await ky
-			.post(`http://localhost:${port}/decompose-tasks`, {
-				json: {
+		const data = await fetchJsonWithRetry<DecomposeTaskResponse>(
+			`http://localhost:${port}/decompose-tasks`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
 					requirement,
 					count,
 					model: model.id,
 					apiKey: provider?.apiKey,
 					baseUrl: provider?.baseUrl,
 					providerType: provider?.apiType || "openai",
-				} satisfies DecomposeTaskRequest,
+				} satisfies DecomposeTaskRequest),
 				signal: abortSignal,
-				timeout: 300000,
-				retry: 3,
-			})
-			.json();
+			},
+			{
+				signal: abortSignal,
+				timeoutMs: TASK_DECOMPOSE_TIMEOUT_MS,
+				retries: TASK_DECOMPOSE_RETRIES,
+				retryDelayMs: 500,
+			},
+		);
 
 		logger.debug("[TaskDecomposer] Received response:", data);
 
-		if (!data.tasks || !Array.isArray(data.tasks)) {
+		if (!data || !Array.isArray(data.tasks)) {
 			logger.error("[TaskDecomposer] Invalid response format:", data);
 			return [];
 		}
 
-		// Extract task contents
-		const taskContents = data.tasks.map((task) => task.content);
+		const taskContents = data.tasks.flatMap((task): string[] =>
+			task && typeof task.content === "string" ? [task.content] : [],
+		);
 		logger.info("[TaskDecomposer] Decomposed tasks:", taskContents);
 
 		return taskContents;

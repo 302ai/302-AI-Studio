@@ -1,6 +1,7 @@
 import { createLogger } from "@shared/logger";
 import { type } from "arktype";
 import ky from "ky";
+import { redactValue } from "../utils/redact";
 
 const logger = createLogger("apis");
 
@@ -23,11 +24,15 @@ type Ai302UserInfo = typeof ai302UserInfoSchema.infer;
  * @param apiKey - The API key for the 302.AI user
  * @returns The 302.AI user info
  */
-export async function fetch302AIUserInfo(apiKey: string): Promise<Ai302UserInfo> {
+export async function fetch302AIUserInfo(
+	apiKey: string,
+	signal?: AbortSignal,
+): Promise<Ai302UserInfo> {
 	try {
 		const response = await ky
 			.get("https://dash-api.302ai.cn/user/v2/info", {
 				timeout: 180000,
+				signal,
 				retry: {
 					limit: 3,
 					methods: ["get"],
@@ -49,7 +54,7 @@ export async function fetch302AIUserInfo(apiKey: string): Promise<Ai302UserInfo>
 
 		return validated;
 	} catch (error) {
-		logger.error("Failed to fetch 302.AI user info:", error);
+		logger.error("Failed to fetch 302.AI user info:", redactValue(error));
 		throw new Error("Failed to fetch 302.AI user info");
 	}
 }
@@ -74,11 +79,13 @@ type Ai302ToolsList = typeof ai302ToolListSchema.infer;
 
 export async function fetch302AIToolList(
 	lang: "cn" | "en" | "jp",
+	signal?: AbortSignal,
 ): Promise<Ai302ToolsList["data"]["data"]> {
 	try {
 		const response = await ky
 			.get("https://dash-api.302ai.cn/gpt/api/tool/list", {
 				timeout: 180000,
+				signal,
 				retry: {
 					limit: 3,
 					methods: ["get"],
@@ -172,7 +179,7 @@ export async function fetch302AIToolList(
 
 		return tools;
 	} catch (error) {
-		logger.error("Failed to fetch 302.AI tools list:", error);
+		logger.error("Failed to fetch 302.AI tools list:", redactValue(error));
 		throw new Error("Failed to fetch 302.AI tools list");
 	}
 }
@@ -190,13 +197,17 @@ const ai302ToolDetailSchema = type({
 
 type Ai302ToolDetail = typeof ai302ToolDetailSchema.infer;
 
-export async function fetch302AIToolDetail(apiKey: string): Promise<Ai302ToolDetail> {
+export async function fetch302AIToolDetail(
+	apiKey: string,
+	signal?: AbortSignal,
+): Promise<Ai302ToolDetail> {
 	try {
 		const response = await ky
 			.get("https://dash-api.302ai.cn/gpt/api/v1/code", {
 				searchParams: {
 					apikey: apiKey,
 				},
+				signal,
 			})
 			.json();
 
@@ -205,14 +216,14 @@ export async function fetch302AIToolDetail(apiKey: string): Promise<Ai302ToolDet
 			logger.error(
 				"Failed to validate 302.AI tool detail:",
 				validated.summary,
-				JSON.stringify(response),
+				redactValue(response),
 			);
 			throw new Error("Invalid response format from 302.AI tool detail API");
 		}
 
 		return validated;
 	} catch (error) {
-		logger.error("Failed to fetch 302.AI tool detail:", error);
+		logger.error("Failed to fetch 302.AI tool detail:", redactValue(error));
 		throw new Error("Failed to fetch 302.AI tool detail");
 	}
 }

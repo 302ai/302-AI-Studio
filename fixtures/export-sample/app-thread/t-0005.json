@@ -1,0 +1,33 @@
+{
+	"json": {
+		"id": "t-0005",
+		"title": "边界线程：窗口终点",
+		"temperature": null,
+		"topP": null,
+		"frequencyPenalty": null,
+		"presencePenalty": null,
+		"maxTokens": null,
+		"inputValue": "",
+		"attachments": [],
+		"mcpServers": [],
+		"mcpServerIds": [],
+		"isThinkingActive": false,
+		"isOnlineSearchActive": false,
+		"isMCPActive": false,
+		"selectedModel": {
+			"id": "sample-lite",
+			"name": "sample-lite",
+			"type": "language",
+			"providerId": "sample-provider",
+			"capabilities": ["function_call"],
+			"custom": false,
+			"enabled": true,
+			"collected": false,
+			"remark": "",
+			"isFeatured": false
+		},
+		"isPrivateChatActive": false,
+		"apiKeyHash": "deadbeef",
+		"updatedAt": "2026-05-31T23:59:59.000Z"
+	}
+}

@@ -21,99 +21,142 @@ interface Choice {
 	finish_reason?: string;
 }
 
+/**
+ * Create a fetch wrapper that:
+ * 1. appends 302.AI provider options to the request body, and
+ * 2. converts upstream citations into Markdown appended to the final delta.
+ */
 export function createCitationsFetch(
 	providerOptions?: Record<string, boolean | string>,
 	customFetch: typeof fetch = fetch,
 ): typeof fetch {
 	return async (url, options) => {
-		// Modify request body to add provider options if needed
-		if (options?.body && providerOptions && Object.keys(providerOptions).length > 0) {
+		const requestOptions: RequestInit = { ...options };
+
+		if (requestOptions.body && providerOptions && Object.keys(providerOptions).length > 0) {
 			try {
 				let bodyText: string;
 
-				if (typeof options.body === "string") {
-					bodyText = options.body;
+				if (typeof requestOptions.body === "string") {
+					bodyText = requestOptions.body;
 				} else {
-					// For other types (including ReadableStream), convert to text
-					// Note: This will consume the stream, so we need to recreate it
-					bodyText = await new Response(options.body as BodyInit).text();
+					// Consume the stream/bytes and replace them with the modified body.
+					bodyText = await new Response(requestOptions.body as BodyInit).text();
 				}
 
-				const bodyJson = JSON.parse(bodyText);
-
-				// Add provider options directly to request body
+				const bodyJson = JSON.parse(bodyText) as Record<string, unknown>;
 				Object.assign(bodyJson, providerOptions);
 
-				logger.info("[302.AI] Adding provider options to request:", providerOptions);
 				logger.info(
-					"[302.AI] Modified request body (full):",
-					JSON.stringify(bodyJson, null, 2),
+					"[302.AI] Adding provider options to request:",
+					Object.keys(providerOptions),
 				);
 
-				options.body = JSON.stringify(bodyJson);
+				requestOptions.body = JSON.stringify(bodyJson);
 			} catch (error) {
 				logger.error("[302.AI] Failed to modify request body:", error);
 			}
 		}
 
-		const response = await customFetch(url, options);
-		const citationsProcessor = new CitationsProcessor();
-		return interceptSSEResponse(response, citationsProcessor);
+		const response = await customFetch(url, requestOptions);
+		return interceptSSEResponse(response, new CitationsProcessor());
 	};
 }
 
+/**
+ * Intercept an SSE response and run it through a citations processor.
+ *
+ * The pump is fully guarded: client disconnects cancel the upstream reader,
+ * upstream errors are surfaced via `controller.error`, and the controller is
+ * closed exactly once.
+ */
 export function interceptSSEResponse(response: Response, processor: CitationsProcessor): Response {
-	const clonedResponse = response.clone();
 	const contentType = response.headers.get("content-type");
+	const originalStream = response.body;
 
-	if (contentType?.includes("text/event-stream")) {
-		const originalStream = clonedResponse.body;
-		if (originalStream) {
-			const reader = originalStream.getReader();
-			const decoder = new TextDecoder();
-
-			const interceptedStream = new ReadableStream({
-				start: (controller) => {
-					const pump = (): Promise<void> => {
-						return reader.read().then(({ done, value }) => {
-							if (done) {
-								const finalChunk = processor.flushBuffer();
-								if (finalChunk) {
-									const encoder = new TextEncoder();
-									const finalValue = encoder.encode(finalChunk);
-									controller.enqueue(finalValue);
-								}
-								controller.close();
-								return;
-							}
-
-							const chunk = decoder.decode(value, { stream: true });
-							const processedChunk = processor.processSSEChunk(chunk);
-							if (processedChunk) {
-								const encoder = new TextEncoder();
-								const processedValue = encoder.encode(processedChunk);
-								controller.enqueue(processedValue);
-							}
-							return pump();
-						});
-					};
-					return pump();
-				},
-			});
-
-			return new Response(interceptedStream, {
-				status: response.status,
-				statusText: response.statusText,
-				headers: response.headers,
-			});
-		}
+	if (!contentType?.includes("text/event-stream") || !originalStream) {
+		return response;
 	}
 
-	return response;
+	const reader = originalStream.getReader();
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	let cancelled = false;
+	let closed = false;
+
+	const closeOnce = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+		if (closed) {
+			return;
+		}
+		closed = true;
+		try {
+			controller.close();
+		} catch {
+			// Already closed by the runtime.
+		}
+	};
+
+	const interceptedStream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			try {
+				while (!cancelled) {
+					const { done, value } = await reader.read();
+
+					if (done) {
+						const finalChunk = processor.flushBuffer();
+						if (finalChunk && !cancelled) {
+							try {
+								controller.enqueue(encoder.encode(finalChunk));
+							} catch {
+								cancelled = true;
+							}
+						}
+						break;
+					}
+
+					const chunk = decoder.decode(value, { stream: true });
+					const processedChunk = processor.processSSEChunk(chunk);
+					if (processedChunk && !cancelled) {
+						try {
+							controller.enqueue(encoder.encode(processedChunk));
+						} catch {
+							cancelled = true;
+							break;
+						}
+					}
+				}
+			} catch (error) {
+				if (!cancelled) {
+					logger.error("[CitationsProcessor] Error processing chunk:", error);
+					closed = true;
+					try {
+						controller.error(error);
+					} catch {
+						// Controller already closed.
+					}
+				}
+			} finally {
+				if (!cancelled) {
+					closeOnce(controller);
+				}
+			}
+		},
+		cancel() {
+			cancelled = true;
+			void reader.cancel().catch(() => undefined);
+		},
+	});
+
+	return new Response(interceptedStream, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+	});
 }
 
 class CitationsProcessor {
 	private citations: string[] = [];
+	private citationSet = new Set<string>();
 	private hasAddedCitations = false;
 	private buffer = "";
 
@@ -134,19 +177,21 @@ class CitationsProcessor {
 		return processedLines.length > 0 ? `${processedLines.join("\n")}\n` : "";
 	}
 
-	private processLine(line: string): string {
+	private processLine(rawLine: string): string {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
 		if (!line.startsWith("data: ")) {
-			let data: { error?: { message: string } };
 			try {
-				data = JSON.parse(line);
-			} catch (_error) {
-				return line;
+				const data = JSON.parse(line) as { error?: { message?: string } };
+				if (data?.error) {
+					throw new Error(data.error.message || "Upstream stream error");
+				}
+			} catch (error) {
+				if (error instanceof SyntaxError) {
+					return line;
+				}
+				throw error;
 			}
-
-			if (data?.error) {
-				throw new Error(data.error.message);
-			}
-
 			return line;
 		}
 
@@ -160,7 +205,6 @@ class CitationsProcessor {
 			const data = JSON.parse(jsonStr) as SSEData;
 			this.extractCitations(data);
 			this.addCitationsIfNeeded(data);
-
 			return `data: ${JSON.stringify(data)}`;
 		} catch {
 			return line;
@@ -173,15 +217,28 @@ class CitationsProcessor {
 
 	private extractCitations(data: SSEData): void {
 		const citations = data.citations;
-		if (this.citations.length === 0 && citations && citations.length > 0) {
-			this.citations = citations;
+		if (!Array.isArray(citations)) {
+			return;
+		}
+
+		for (const citation of citations) {
+			if (typeof citation !== "string" || citation.trim() === "") {
+				continue;
+			}
+			if (this.citationSet.has(citation)) {
+				continue;
+			}
+			this.citationSet.add(citation);
+			this.citations.push(citation);
 		}
 	}
 
 	private addCitationsIfNeeded(data: SSEData): void {
 		const choice = this.getFirstChoice(data);
 
-		if (!this.shouldAddCitations(choice)) return;
+		if (!this.shouldAddCitations(choice)) {
+			return;
+		}
 
 		const delta = choice?.delta;
 		const existingContent = delta?.content || "";
@@ -222,7 +279,10 @@ class CitationsProcessor {
 	}
 
 	flushBuffer(): string {
-		if (this.buffer.trim() === "") return "";
+		if (this.buffer.trim() === "") {
+			this.buffer = "";
+			return "";
+		}
 
 		const finalLine = this.processLine(this.buffer);
 		this.buffer = "";

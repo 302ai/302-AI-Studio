@@ -82,8 +82,16 @@ export class FChatTransport<UI_MESSAGE extends ChatMessage> implements ChatTrans
 	}: Parameters<ChatTransport<UI_MESSAGE>["sendMessages"]>[0]): Promise<
 		ReadableStream<UIMessageChunk>
 	> {
+		if (abortSignal?.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
+
 		const resolvedHeaders = await resolve(this.headers);
 		const resolvedBody = await resolve(this.body);
+		if (abortSignal?.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
+
 		const mergedHeaders = {
 			...resolvedHeaders,
 			...(requestHeaders instanceof Headers
@@ -106,15 +114,17 @@ export class FChatTransport<UI_MESSAGE extends ChatMessage> implements ChatTrans
 			messageId: options.messageId,
 		});
 
+		if (abortSignal?.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
+
 		const finalHeaders = preparedRequest?.headers ?? mergedHeaders;
 		const finalBody = preparedRequest?.body ?? mergedBody;
 
-		const resolvedHandler =
-			typeof this.handler === "function"
-				? (this.handler as () => HF)()
-				: (this.handler as HF);
-
-		return await resolvedHandler({
+		// A factory ignores its argument and returns an HF. Calling a direct HF
+		// with the same argument is harmless, so resolve either form without
+		// relying on function arity.
+		const handlerOptions = {
 			chatId: options.chatId,
 			messages: options.messages,
 			body: finalBody,
@@ -123,7 +133,21 @@ export class FChatTransport<UI_MESSAGE extends ChatMessage> implements ChatTrans
 			trigger: options.trigger,
 			messageId: options.messageId,
 			metadata: options.metadata,
-		});
+		};
+
+		const firstResult = (this.handler as (arg: typeof handlerOptions) => unknown)(
+			handlerOptions,
+		);
+		const resolvedResult =
+			typeof firstResult === "function" ? (firstResult as HF)(handlerOptions) : firstResult;
+
+		const stream = (await resolvedResult) as { getReader?: unknown } | null;
+
+		if (!stream || typeof stream.getReader !== "function") {
+			throw new Error("FChatTransport handler did not return a ReadableStream");
+		}
+
+		return stream as ReadableStream<UIMessageChunk>;
 	}
 
 	async reconnectToStream(

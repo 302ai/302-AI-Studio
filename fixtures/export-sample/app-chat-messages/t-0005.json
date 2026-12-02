@@ -1,0 +1,53 @@
+{
+	"json": [
+		{
+			"id": "u-t-0005-00",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "复用 t-0002 的 A 版图做月底归档封面。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0005-01",
+			"role": "assistant",
+			"parts": [
+				{ "type": "step-start" },
+				{ "type": "text", "text": "已复用同一张图（应去重为同一附件）。" },
+				{
+					"type": "file",
+					"mediaType": "image/png",
+					"filename": "img-a.png",
+					"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+				}
+			],
+			"metadata": {
+				"model": "sample-vision",
+				"provider": "ai302",
+				"createdAt": "2026-05-31T23:51:00.000Z"
+			}
+		},
+		{
+			"id": "u-t-0005-02",
+			"role": "user",
+			"parts": [{ "type": "text", "text": "封面 OK，归档。" }],
+			"metadata": {
+				"userPromptTemplateContent": "{{#input#}}",
+				"userPromptTemplateVariables": ["input"],
+				"userPromptTemplateMap": {}
+			}
+		},
+		{
+			"id": "a-t-0005-03",
+			"role": "assistant",
+			"parts": [{ "type": "step-start" }, { "type": "text", "text": "本月归档完成。" }],
+			"metadata": {
+				"model": "sample-lite",
+				"provider": "ai302",
+				"createdAt": "2026-05-31T23:59:59.000Z"
+			}
+		}
+	]
+}
