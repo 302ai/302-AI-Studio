@@ -5,6 +5,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { ModelProvider } from "@shared/storage/provider";
 import type { ThinkingBudgetType } from "@shared/types";
+import { get302AIBaseUrlWithoutV1 } from "@shared/utils/302ai-base-url";
 import { extractReasoningMiddleware, wrapLanguageModel } from "ai";
 import { createCitationsFetch } from "../citations-processor";
 import {
@@ -129,8 +130,11 @@ export function createChatLanguageModel(options: ChatModelOptions): ProviderLang
 				return anthropic.chat(model);
 			}
 
+			// createAI302 builds URLs as `${baseURL}/v1/chat/completions`, while
+			// provider entries store an OpenAI-style base URL ending with `/v1`;
+			// strip it to avoid a doubled `/v1/v1/...` upstream path that 404s.
 			const ai302 = createAI302({
-				baseURL: resolveBaseUrl("302ai", baseUrl),
+				baseURL: get302AIBaseUrlWithoutV1(resolveBaseUrl("302ai", baseUrl)),
 				apiKey: resolveApiKey(apiKey),
 				fetch: createCitationsFetch(provider302Options, proxyFetch),
 			});

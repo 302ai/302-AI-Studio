@@ -351,7 +351,8 @@ describe("chat routes", () => {
 			unknown
 		>;
 		expect(factoryOptions).toMatchObject({
-			baseURL: "https://api.302ai.com/v1",
+			// createAI302 appends /v1 itself, so the base must not end with /v1.
+			baseURL: "https://api.302ai.com",
 			apiKey: "sk-test-secret-123456",
 		});
 		expect(typeof factoryOptions.fetch).toBe("function");
